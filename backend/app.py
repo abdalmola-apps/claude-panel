@@ -1479,18 +1479,79 @@ def marketplace_remove(payload: dict = Body(...)):
 # --------------------------------------------------------------------------- #
 # hooks — AI example generator
 # --------------------------------------------------------------------------- #
+def _claude_text_argv(prompt: str, model: str) -> list[str]:
+    """argv for `claude` as an isolated text generator.
+
+    The prompt contains user-supplied text, so the boundary is `--tools ""` (no
+    built-in tools) plus --strict-mcp-config (none of the user's MCP servers).
+    Plan mode alone is not one: it still reads files and runs shell commands.
+    """
+    return [
+        "claude", "-p", prompt, "--model", model, "--permission-mode", "plan",
+        "--tools", "", "--strict-mcp-config",
+        # otherwise the user's own SessionStart/Stop/... hooks fire on every run
+        "--settings", '{"disableAllHooks": true}',
+        "--no-session-persistence",
+    ]
+
+
+# Events whose hooks may be type "prompt"; the others skip or reject it.
+_HOOK_PROMPT_TYPE_EVENTS = (
+    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PermissionRequest",
+    "PermissionDenied", "Stop", "SubagentStop", "TaskCreated", "TaskCompleted",
+    "TeammateIdle", "UserPromptSubmit", "UserPromptExpansion",
+)
+_HOOK_IF_EVENTS = (
+    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
+    "PermissionDenied", "PreSkillShellCommand",
+)
+# Events where exit code 2 stops the action.
+_HOOK_EXIT2_EVENTS = (
+    "PreToolUse", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand", "Stop",
+    "SubagentStop", "TeammateIdle", "TaskCreated", "TaskCompleted", "ConfigChange",
+    "PostToolBatch", "PreCompact", "PreModelSwitch", "Elicitation", "ElicitationResult",
+)
+
 _HOOK_PROMPT = (
     "You generate ONE Claude Code hooks configuration fragment and nothing else.\n"
     "Output ONLY a compact JSON object — no prose, no explanation, no markdown fences.\n"
     "Top-level keys must be hook event names from: " + ", ".join(_HOOK_EVENTS) + ".\n"
     "Each value is an array of groups: {\"matcher\": \"Tool|Tool\", "
     "\"hooks\": [{\"type\": \"command\", \"command\": \"<shell one-liner>\"}]}.\n"
-    "Omit \"matcher\" for events that have none (Stop, SessionStart, UserPromptSubmit, "
-    "Pre/PostCompact, Notification). The command receives the hook event JSON on stdin — "
+    "Matcher values: "
+    + "; ".join(f"{e}={'|'.join(m)}" for e, m in _HOOK_EVENT_MATCHERS.items() if m)
+    + ". Tool events match tool names (e.g. Bash, Write|Edit, mcp__.*), SubagentStart/"
+    "SubagentStop agent types, FileChanged literal file names separated by |, "
+    "Pre/PostModelSwitch model names, Elicitation/ElicitationResult MCP server names, "
+    "UserPromptExpansion command names. Omit \"matcher\" to match everything, and always "
+    "omit it for: "
+    + ", ".join(e for e, m in _HOOK_EVENT_MATCHERS.items() if m is None) + ".\n"
+    "Optional keys on any hook: \"timeout\" (seconds), \"statusMessage\", and \"if\": exactly one "
+    "permission rule such as \"Edit(*.ts)\" or \"Bash(git *)\", allowed only on "
+    + ", ".join(_HOOK_IF_EVENTS) + " (on any other event a hook with \"if\" never runs).\n"
+    "Optional keys on type \"command\" only: \"async\": true (background) or \"asyncRewake\": true "
+    "(background, and exit code 2 wakes Claude with stderr; use it for slow checks such as tests).\n"
+    "Instead of a command, a hook may be {\"type\": \"prompt\", \"prompt\": \"<yes/no rule for a "
+    "model; $ARGUMENTS is the event JSON>\"} when the request needs judgement, only on: "
+    + ", ".join(_HOOK_PROMPT_TYPE_EVENTS) + " (it cannot deny a PermissionRequest).\n"
+    "A command receives the hook event JSON on stdin — "
     "use `jq -r` to read fields like .tool_input.file_path or .tool_input.command.\n"
     "The command MUST be safe and non-destructive: never delete, overwrite, push, or send "
-    "data anywhere; prefer read-only logging, formatting, notifications, or a deny decision. "
-    "End risky pipelines with `|| true` so a failure never blocks the tool.\n"
+    "data anywhere; prefer read-only logging, formatting, notifications, or a deny decision.\n"
+    "Logging, formatting and notification commands: end with `|| true` so a failure never "
+    "gets in the way.\n"
+    "Commands meant to block: never use `|| true`. Print the reason to stderr and exit 2, which "
+    "blocks only on " + ", ".join(_HOOK_EXIT2_EVENTS) + ". Also set \"onFailure\": \"block\" on the "
+    "hook so a crash or timeout blocks too, except on Stop, SubagentStop, TaskCompleted, "
+    "TeammateIdle or with async/asyncRewake, where it has no effect. PreToolUse may instead exit 0 "
+    "and print {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":"
+    "\"deny\",\"permissionDecisionReason\":\"...\"}}. PermissionRequest ignores exit 2: print "
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":"
+    "\"allow\" or \"deny\"}}}. PostToolUse cannot block, but exit 2 shows stderr to Claude.\n"
+    "Example of a complete answer: {\"PostToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":"
+    "\"command\",\"command\":\"jq -r '.tool_input.command' >> ~/bash.log || true\"}]}]}\n"
+    "The answer must have at least one event key with at least one hook that does what the "
+    "request asks.\n"
     "Request: "
 )
 
@@ -1513,8 +1574,16 @@ def _extract_json_object(text: str):
         return None
     if not isinstance(obj, dict):
         return None
-    # keep only recognised event keys so junk never reaches the draft
-    clean = {k: v for k, v in obj.items() if k in _HOOK_EVENTS and isinstance(v, list)}
+    # keep only recognised events and well-formed groups so junk never reaches the draft
+    clean = {}
+    for event, groups in obj.items():
+        if event not in _HOOK_EVENTS or not isinstance(groups, list):
+            continue
+        good = [g for g in groups
+                if isinstance(g, dict) and isinstance(g.get("hooks"), list) and g["hooks"]
+                and all(isinstance(h, dict) for h in g["hooks"])]
+        if good:
+            clean[event] = good
     return clean or None
 
 
@@ -1558,12 +1627,8 @@ def hooks_generate(payload: dict = Body(...)):
                 "hooks": None, "code": None, "raw": raw, "stderr": stderr}
 
     try:
-        # --permission-mode plan: the generator only needs to emit text, so run
-        # it with tool use disabled rather than inheriting the user's mode (which
-        # may be bypassPermissions). The prompt body is user-supplied, so this is
-        # the enforcement boundary, not the in-prompt "be safe" text.
         r = subprocess.run(
-            ["claude", "-p", _HOOK_PROMPT + prompt, "--model", model, "--permission-mode", "plan"],
+            _claude_text_argv(_HOOK_PROMPT + prompt, model), stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=120, cwd=tempfile.gettempdir(),
         )
     except FileNotFoundError:
@@ -1667,9 +1732,7 @@ def agents_generate(payload: dict = Body(...)):
         return {"ok": False, "reason": reason, "message": message, "agent": None, "raw": raw}
 
     try:
-        # plan mode + scratch cwd: the generator only emits a JSON definition,
-        # so it never needs to touch the filesystem or run commands.
-        r = subprocess.run(["claude", "-p", prompt, "--model", model, "--permission-mode", "plan"],
+        r = subprocess.run(_claude_text_argv(prompt, model),
                            capture_output=True, text=True, timeout=120, cwd=tempfile.gettempdir())
     except FileNotFoundError:
         return fail("not_installed", "The `claude` CLI isn’t installed on this machine.")
