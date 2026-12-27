@@ -742,7 +742,7 @@ _FM_BLOCK_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n(?:[ \t]*\r
 
 def _keep_frontmatter(path: Path, content: str) -> str:
     """Put the file's own frontmatter back when an edit arrives without one."""
-    if path.name == "MEMORY.md" or content.startswith("---") or not path.exists():
+    if path.name == "MEMORY.md" or content.lstrip("\ufeff \t\r\n").startswith("---") or not path.exists():
         return content
     m = _FM_BLOCK_RE.match(path.read_bytes().decode("utf-8", "replace"))
     if not m:
@@ -757,6 +757,8 @@ def put_memory(payload: dict = Body(...)):
     content = payload.get("content")
     if not raw_path or content is None:
         raise HTTPException(400, "path and content required")
+    if not isinstance(raw_path, str) or not isinstance(content, str):
+        raise HTTPException(400, "path and content must be text")
     path = _jail(Path(raw_path))
     if "memory" not in path.parts or not str(path).endswith(".md"):
         raise HTTPException(400, "refused: not a memory .md file")
@@ -788,6 +790,11 @@ def list_backups():
 # --------------------------------------------------------------------------- #
 # sessions
 # --------------------------------------------------------------------------- #
+# A systemd user service started at boot does not get ~/.local/bin, where the
+# native installer puts `claude`, so every CLI call would fail there.
+if shutil.which("claude") is None and (HOME / ".local/bin/claude").exists():
+    os.environ["PATH"] = os.pathsep.join(filter(None, (os.environ.get("PATH"), str(HOME / ".local/bin"))))
+
 _BG_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 _LIVE_TTL = 3.0
@@ -900,8 +907,9 @@ def _live_sessions(fresh: bool = False) -> tuple[list[dict], str]:
     live=False are finished background sessions."""
     global _live_cache
     with _live_lock:
-        if not fresh and _live_cache and time.monotonic() - _live_cache[0] < _LIVE_TTL:
-            return _live_cache[1], _live_cache[2]
+        cached = _live_cache  # a stop request can reset it at any moment
+        if not fresh and cached and time.monotonic() - cached[0] < _LIVE_TTL:
+            return cached[1], cached[2]
         rows = _live_from_agents()
         source = "ps" if rows is None else "agents"
         entries = sorted(_live_from_ps() if rows is None else rows, key=lambda e: -e["uptimeSec"])
@@ -1038,7 +1046,8 @@ def get_sessions(limit: int = 20, offset: int = 0):
         if e["live"]:
             jf = _transcript_for(e, entries)
             running.append({**e, "name": (_cached_by_stat(jf, _session_name) if jf else "") or e["name"]})
-    by_sid = {e["sessionId"]: e for e in entries if e["sessionId"]}
+    # live entries last, so they win over a finished one with the same session id
+    by_sid = {e["sessionId"]: e for e in sorted(entries, key=lambda e: e["live"]) if e["sessionId"]}
     files = []
     if PROJECTS_DIR.exists():
         for jf in PROJECTS_DIR.glob("*/*.jsonl"):
@@ -1124,7 +1133,7 @@ def _content_text(content) -> str:
     if isinstance(content, list):
         for c in content:
             if isinstance(c, dict) and c.get("type") == "text":
-                return c.get("text", "")
+                return c["text"] if isinstance(c.get("text"), str) else ""
             if isinstance(c, str):
                 return c
     return ""
@@ -1162,13 +1171,16 @@ def _session_activity(path: Path) -> dict:
             obj = json.loads(ln)
         except Exception:
             continue
+        # the format is internal to Claude Code: one odd row must not fail the page
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        if not isinstance(msg, dict):
+            continue
         typ = obj.get("type")
-        msg = obj.get("message") or {}
         role = msg.get("role")
         content = msg.get("content")
         if typ == "user" or role == "user":
             if open_questions and isinstance(content, list):
-                open_questions -= {c.get("tool_use_id") for c in content
+                open_questions -= {str(c.get("tool_use_id")) for c in content
                                    if isinstance(c, dict) and c.get("type") == "tool_result"}
             if _is_injected(obj):
                 continue
@@ -1178,11 +1190,11 @@ def _session_activity(path: Path) -> dict:
         elif typ == "assistant" or role == "assistant":
             if msg.get("model"):
                 model = msg["model"]
-            usage = msg.get("usage") or {}
-            if usage:
-                full_in = (usage.get("input_tokens", 0)
-                           + usage.get("cache_read_input_tokens", 0)
-                           + usage.get("cache_creation_input_tokens", 0))
+            usage = msg.get("usage")
+            if isinstance(usage, dict) and usage:
+                full_in = ((usage.get("input_tokens") or 0)
+                           + (usage.get("cache_read_input_tokens") or 0)
+                           + (usage.get("cache_creation_input_tokens") or 0))
                 if full_in:
                     tin = full_in           # last turn's real context footprint
                 # one message spans several rows that repeat its usage
@@ -1193,7 +1205,7 @@ def _session_activity(path: Path) -> dict:
                     if not isinstance(c, dict):
                         continue
                     if c.get("type") == "tool_use":
-                        name = c.get("name", "")
+                        name = str(c.get("name") or "")
                         recent_tools.append(name)
                         inp = c.get("input") if isinstance(c.get("input"), dict) else {}
                         detail = ""
@@ -1206,10 +1218,10 @@ def _session_activity(path: Path) -> dict:
                         elif name in ("WebFetch", "WebSearch"):
                             detail = inp.get("url") or inp.get("query") or ""
                         elif name in ("Task", "Agent"):
-                            st = inp.get("subagent_type") or ""
-                            desc = inp.get("description") or (inp.get("prompt") or "")
+                            st = str(inp.get("subagent_type") or "")
+                            desc = str(inp.get("description") or inp.get("prompt") or "")
                             detail = (st + (": " if st and desc else "") + desc)
-                            last_subagent = {"type": st, "task": (inp.get("description") or inp.get("prompt") or "")[:200]}
+                            last_subagent = {"type": st, "task": desc[:200]}
                         elif name == "Workflow":
                             detail = inp.get("name") or inp.get("description") or inp.get("scriptPath") or ""
                         elif name == "Skill":
@@ -1229,7 +1241,7 @@ def _session_activity(path: Path) -> dict:
                             if isinstance(qs, list) and qs and isinstance(qs[0], dict):
                                 detail = qs[0].get("question") or ""
                         steps.append({"tool": name, "detail": str(detail)[:140]})
-                    elif c.get("type") == "text" and c.get("text", "").strip():
+                    elif c.get("type") == "text" and isinstance(c.get("text"), str) and c["text"].strip():
                         last_text = c["text"].strip()[:240]
     recent_tools = [t for t in recent_tools if t][-14:]
     counts: dict[str, int] = {}

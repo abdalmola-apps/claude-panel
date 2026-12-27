@@ -31,16 +31,16 @@ function initials(t: string) {
 }
 
 const PHASE: Record<string, { color: string; ico: string; ar?: string }> = {
-  "Implementing": { color: "var(--accent)", ico: "✎" },
-  "Running / testing": { color: "#d9a334", ico: "▶" },
-  "Exploring": { color: "#3fa796", ico: "⌕" },
-  "Researching": { color: "#7c9e5e", ico: "◎" },
-  "Delegating": { color: "#a07cc5", ico: "⇅" },
+  "Implementing": { color: "var(--accent)", ico: "✎", ar: "ينفّذ" },
+  "Running / testing": { color: "#d9a334", ico: "▶", ar: "يشغّل / يختبر" },
+  "Exploring": { color: "#3fa796", ico: "⌕", ar: "يستكشف" },
+  "Researching": { color: "#7c9e5e", ico: "◎", ar: "يبحث" },
+  "Delegating": { color: "#a07cc5", ico: "⇅", ar: "يفوّض" },
   "Planning": { color: "#4aa3df", ico: "☰", ar: "يخطّط" },
   "Using MCP": { color: "#2bb3a3", ico: "⧉", ar: "يستخدم MCP" },
   "Waiting for you": { color: "var(--ask)", ico: "?", ar: "بانتظارك" },
-  "Thinking": { color: "var(--muted)", ico: "…" },
-  "Idle": { color: "var(--muted)", ico: "⏸" },
+  "Thinking": { color: "var(--muted)", ico: "…", ar: "يفكّر" },
+  "Idle": { color: "var(--muted)", ico: "⏸", ar: "خامل" },
 };
 
 const STATUS: Record<string, { color: string; label: string }> = {
@@ -223,7 +223,7 @@ export function ActivityPage() {
               role="button"
               tabIndex={0}
               onClick={() => setDetailId(w.key)}
-              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailId(w.key); } }}
+              onKeyDown={(e) => { if (e.target !== e.currentTarget) return; /* Enter on the inner Stop button */ if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailId(w.key); } }}
               title="Open session details"
               aria-label={`Session details for ${base(w.project)}`}
               style={{
