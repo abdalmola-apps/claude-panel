@@ -2,14 +2,53 @@ import { useMemo, useState } from "react";
 import { useStore } from "../lib/store";
 import { useT } from "../lib/i18n";
 import { api } from "../lib/api";
-import { Card, Modal, Row } from "../components/ui";
+import { Card, Modal, Row, Toggle } from "../components/ui";
 
 type Fragment = Record<string, any[]>;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Handler type -> fields Claude Code requires for it. */
+const HANDLER_FIELDS = new Map<unknown, string[]>([
+  ["command", ["command"]],
+  ["http", ["url"]],
+  ["mcp_tool", ["server", "tool"]],
+  ["prompt", ["prompt"]],
+  ["agent", ["prompt"]],
+]);
+
+/** First structural problem in a hooks value, or null. Unknown event names are
+ *  not a problem here: Claude Code skips them, and newer versions add events. */
+function validateHooks(v: unknown, tr: (en: string, ar: string) => string): string | null {
+  // isolate the JSON path so it keeps its order inside Arabic text
+  const at = (path: string) => `\u2068${path}\u2069: `;
+  if (!isObj(v)) return tr("Hooks must be a JSON object keyed by event name.", "يجب أن تكون المُشغّلات كائن JSON مفاتيحه أسماء الأحداث.");
+  for (const [event, groups] of Object.entries(v)) {
+    if (!Array.isArray(groups)) return at(event) + tr("must be an array of matcher groups.", "يجب أن يكون مصفوفة من مجموعات المُطابِقات.");
+    for (const [i, g] of groups.entries()) {
+      const gp = `${event}[${i}]`;
+      if (!isObj(g)) return at(gp) + tr("must be an object.", "يجب أن يكون كائنًا.");
+      if (g.matcher !== undefined && typeof g.matcher !== "string") return at(`${gp}.matcher`) + tr("must be a string.", "يجب أن يكون نصًّا.");
+      if (!Array.isArray(g.hooks)) return at(`${gp}.hooks`) + tr("must be an array.", "يجب أن يكون مصفوفة.");
+      for (const [j, h] of g.hooks.entries()) {
+        const hp = `${gp}.hooks[${j}]`;
+        if (!isObj(h)) return at(hp) + tr("must be an object.", "يجب أن يكون كائنًا.");
+        const required = HANDLER_FIELDS.get(h.type);
+        if (!required) return at(`${hp}.type`) + tr("must be one of: ", "يجب أن يكون أحد القيم: ") + `\u2068${[...HANDLER_FIELDS.keys()].join(", ")}\u2069`;
+        for (const f of required) {
+          const fv = h[f];
+          if (typeof fv !== "string" || !fv.trim()) return at(`${hp}.${f}`) + tr("is required and must be a non-empty string.", "حقل مطلوب ويجب أن يكون نصًّا غير فارغ.");
+        }
+      }
+    }
+  }
+  return null;
+}
 
 /** Deep-merge a hooks fragment into the current hooks object, appending to
  *  matcher arrays and skipping groups that are already present verbatim. */
 function mergeHooks(current: Record<string, any> | undefined, frag: Fragment): { next: Fragment; added: number } {
-  const next: Fragment = structuredClone(current ?? {});
+  const next: Fragment = isObj(current) ? structuredClone(current) as Fragment : {};
   let added = 0;
   for (const [event, groups] of Object.entries(frag)) {
     const arr = Array.isArray(next[event]) ? next[event] : [];
@@ -65,8 +104,10 @@ export function HooksPage() {
     for (const ev of Object.keys(hooks)) {
       const arr = Array.isArray(hooks[ev]) ? hooks[ev] : [];
       for (const g of arr) {
-        const hs = g.hooks ?? [];
-        out.push({ event: ev, matcher: g.matcher ?? "*", cmds: hs.length, types: hs.map((h: any) => h.type).join(", ") });
+        // a hand-edited settings.json may hold malformed groups; they must not break the page
+        if (!isObj(g)) continue;
+        const hs: unknown[] = Array.isArray(g.hooks) ? g.hooks : [];
+        out.push({ event: ev, matcher: String(g.matcher ?? "*"), cmds: hs.length, types: hs.map((h) => (isObj(h) ? String(h.type ?? "?") : "?")).join(", ") });
       }
     }
     return out;
@@ -86,12 +127,12 @@ export function HooksPage() {
     {
       id: "format-on-write",
       title: tr("Auto-format after writes", "تنسيق تلقائي بعد الكتابة"),
-      desc: tr("Runs Prettier on every file Claude writes or edits.", "يشغّل Prettier على كل ملف يكتبه كلود أو يعدّله."),
+      desc: tr("Runs Prettier on every file Claude writes or edits. Prettier must be installed in the project Claude is running in; otherwise the hook does nothing.", "يشغّل Prettier على كل ملف يكتبه كلود أو يعدّله. يجب أن يكون Prettier مُثبَّتًا في المشروع الذي يعمل فيه كلود، وإلا فلن يفعل المُشغّل شيئًا."),
       events: ["PostToolUse"],
       fragment: {
         PostToolUse: [{
           matcher: "Write|Edit",
-          hooks: [{ type: "command", command: `jq -r '.tool_response.filePath // .tool_input.file_path' | { read -r f; [ -n "$f" ] && prettier --write "$f"; } 2>/dev/null || true` }],
+          hooks: [{ type: "command", command: `f=$(jq -r '.tool_input.file_path // empty'); [ -n "$f" ] && npx --no-install prettier --write --ignore-unknown "$f" >/dev/null 2>&1 || true` }],
         }],
       },
     },
@@ -119,26 +160,47 @@ export function HooksPage() {
       },
     },
     {
+      id: "notify-attention",
+      title: tr("Notify when Claude needs you", "إشعار عندما يحتاج كلود إليك"),
+      desc: tr("Fires only while you are not typing: about 6 s after a permission prompt and about 60 s after Claude finishes. With “Desktop notification when done” you get two notifications per idle turn; use the matcher permission_prompt alone to avoid that.", "يعمل فقط ما دمت لا تكتب: بعد نحو 6 ثوانٍ من طلب إذن، ونحو 60 ثانية من انتهاء كلود. مع «إشعار على سطح المكتب عند الانتهاء» يصلك إشعاران لكل دور خامل؛ استخدم المُطابِق permission_prompt وحده لتجنّب ذلك."),
+      events: ["Notification"],
+      fragment: {
+        Notification: [{
+          matcher: "permission_prompt|idle_prompt",
+          hooks: [{ type: "command", command: `jq -r '.message // "Claude needs your attention"' | { read -r m; notify-send -- 'Claude Code' "$m"; } 2>/dev/null || true` }],
+        }],
+      },
+    },
+    {
       id: "test-on-edit",
       title: tr("Run tests after code edits", "تشغيل الاختبارات بعد تعديل الشيفرة"),
-      desc: tr("Runs npm test when a .ts/.tsx/.js/.py file changes.", "يشغّل npm test عند تغيّر ملف ‎.ts/.tsx/.js/.py."),
+      desc: tr("Runs npm test in the background after each .ts/.tsx/.js/.jsx edit and reports failures to Claude. Only when package.json in the current directory has a test script. Each edit starts its own run.", "يشغّل npm test في الخلفية بعد كل تعديل على ملف ‎.ts/.tsx/.js/.jsx ويُبلغ كلود بالإخفاقات. يعمل فقط إذا كان package.json في المجلد الحالي يحتوي على سكربت test. كل تعديل يبدأ تشغيلًا مستقلًّا."),
       events: ["PostToolUse"],
       fragment: {
         PostToolUse: [{
           matcher: "Write|Edit",
-          hooks: [{ type: "command", command: `jq -r '.tool_input.file_path // .tool_response.filePath' | grep -qE '\\.(ts|tsx|js|py)$' && npm test --silent 2>/dev/null || true` }],
+          hooks: [{
+            type: "command",
+            asyncRewake: true,
+            timeout: 300,
+            command: `f=$(jq -r '.tool_input.file_path // empty'); case "$f" in *.ts|*.tsx|*.js|*.jsx) ;; *) exit 0;; esac; t=$(jq -r '.scripts.test // empty' package.json 2>/dev/null); case "$t" in ''|*'no test specified'*) exit 0;; esac; out=$(npm test --silent 2>&1) || { printf 'Tests failed after editing %s:\\n%s\\n' "$f" "$(printf '%s' "$out" | tail -n 40)" >&2; exit 2; }`,
+          }],
         }],
       },
     },
     {
       id: "guard-secrets",
       title: tr("Block edits to secret files", "منع تعديل الملفات السرّية"),
-      desc: tr("Denies Write/Edit on .env, keys and credential files.", "يمنع الكتابة/التعديل على ‎.env والمفاتيح وملفات الاعتماد."),
+      desc: tr("Blocks Write/Edit on .env files (including .env.example), keys and credential files. Shell commands can still change them; add deny rules or the sandbox for that.", "يمنع الكتابة/التعديل على ملفات ‎.env (بما فيها ‎.env.example) والمفاتيح وملفات الاعتماد. تبقى أوامر الصدفة قادرة على تغييرها؛ أضِف قواعد منع أو استخدم الصندوق الرملي لذلك."),
       events: ["PreToolUse"],
       fragment: {
         PreToolUse: [{
           matcher: "Write|Edit",
-          hooks: [{ type: "command", command: `jq -r '.tool_input.file_path // ""' | grep -qE '(\\.env|credentials|secrets|\\.pem|\\.key)$' && printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Editing a secret file is blocked by a hook."}}' || true` }],
+          hooks: [{
+            type: "command",
+            onFailure: "block",
+            command: `f=$(jq -er '.tool_input.file_path // ""') || { echo "Blocked: cannot read hook input" >&2; exit 2; }; if printf '%s' "$f" | grep -qiE '(^|/)(\\.env(\\.[^/]*)?|[^/]*\\.(env|pem|key)|\\.?(credentials|secrets?)|[^/]*(credentials|secrets?)\\.(json|ya?ml|toml|ini|txt)|id_(rsa|ed25519|ecdsa))$'; then echo "Blocked: $f looks like a secret file" >&2; exit 2; fi`,
+          }],
         }],
       },
     },
@@ -161,7 +223,11 @@ export function HooksPage() {
     setAiBusy(true); setAiErr(null); setAiCmd(null); setAiResult(null);
     try {
       const r = await api.generateHook(p);
-      if (r.ok && r.hooks) {
+      const invalid = r.ok && r.hooks ? validateHooks(r.hooks, tr) : null;
+      if (invalid) {
+        setAiErr(tr("Claude returned an invalid hook. ", "أعاد كلود مُشغّلًا غير صالح. ") + invalid);
+        setAiResult({ hooks: null, raw: r.raw });
+      } else if (r.ok && r.hooks) {
         setAiResult({ hooks: r.hooks, raw: r.raw });
       } else {
         const info = reasonText(r.reason, r.message);
@@ -180,7 +246,7 @@ export function HooksPage() {
     <div className="main-inner">
       <div className="page-head">
         <h1>{tr("Hooks", "المُشغّلات (Hooks)")}</h1>
-        <p>{tr("Commands Claude Code runs on lifecycle events (", "أوامر ينفّذها Claude Code عند أحداث دورة الحياة (")}{(meta?.hookEvents ?? []).slice(0, 4).join(", ")}{tr("…). Insert an example below or generate one, then Save.", "…). أدرِج مثالًا من الأسفل أو ولِّد واحدًا، ثم احفظ.")}</p>
+        <p>{tr("Commands Claude Code runs on lifecycle events (", "أوامر ينفّذها Claude Code عند أحداث دورة الحياة (")}{"PreToolUse, PostToolUse, Stop, SessionStart"}{tr("…). Insert an example below or generate one, then Save.", "…). أدرِج مثالًا من الأسفل أو ولِّد واحدًا، ثم احفظ.")}</p>
       </div>
 
       <div style={{ display: "flex", gap: 10, marginBottom: 12, alignItems: "center" }}>
@@ -189,6 +255,19 @@ export function HooksPage() {
       </div>
 
       <Card title={tr("Configured hooks", "المُشغّلات المُعدّة")} sub={summary.length ? `${summary.length} ${tr("matcher group(s)", "مجموعة مُطابِقة")}` : tr("none", "لا شيء")}>
+        <Row
+          title={tr("Disable all hooks", "تعطيل كل المُشغّلات")}
+          desc={tr("Turns hooks off without deleting them. Also disables the custom status line, the file suggestion command, mods you installed and /goal. A project’s settings.local.json can override it.", "يوقف المُشغّلات دون حذفها. يعطّل أيضًا سطر الحالة المخصّص وأمر اقتراح الملفات والتعديلات (mods) التي ثبّتَّها والأمر ‎/goal. يمكن لملف settings.local.json في المشروع تجاوز هذا الإعداد.")}
+        >
+          <Toggle
+            on={settings?.disableAllHooks === true}
+            label={tr("Disable all hooks", "تعطيل كل المُشغّلات")}
+            onChange={(v) => patch((s) => { if (v) s.disableAllHooks = true; else delete s.disableAllHooks; })}
+          />
+        </Row>
+        {settings?.disableAllHooks === true && (
+          <div className="warn" style={{ marginTop: 10 }}><span className="i">⚠</span>{tr("All hooks are disabled. The hooks below are kept but do not run.", "كل المُشغّلات معطّلة. المُشغّلات أدناه محفوظة لكنها لا تعمل.")}</div>
+        )}
         {summary.length === 0 && (
           <div className="empty-state" style={{ padding: 30 }}>
             {tr("No hooks configured yet. Insert one of the examples below.", "لا توجد مُشغّلات مُعدّة بعد. أدرِج أحد الأمثلة في الأسفل.")}
@@ -280,18 +359,24 @@ export function HooksPage() {
             <>
               <button className="btn ghost" onClick={() => setOpen(false)}>{tr("Cancel", "إلغاء")}</button>
               <button className="btn primary" onClick={() => {
-                try {
-                  const parsed = JSON.parse(draft);
-                  patch((s) => { s.hooks = parsed; });
-                  toast(tr("Hooks applied to draft — Save to write", "طُبِّقت المُشغّلات على المسودة — احفظ للكتابة"), "info");
-                  setOpen(false);
-                } catch (e: any) { setErr(tr("Invalid JSON: ", "JSON غير صالح: ") + e.message); }
+                let parsed: unknown;
+                try { parsed = JSON.parse(draft); }
+                catch (e: any) { setErr(tr("Invalid JSON: ", "JSON غير صالح: ") + e.message); return; }
+                const invalid = validateHooks(parsed, tr);
+                if (invalid) { setErr(invalid); return; }
+                const next = parsed as Fragment;
+                const known = meta?.hookEvents;
+                const unknown = known ? Object.keys(next).filter((ev) => !known.includes(ev)) : [];
+                patch((s) => { s.hooks = next; });
+                toast(tr("Hooks applied to draft — Save to write", "طُبِّقت المُشغّلات على المسودة — احفظ للكتابة"), "info");
+                if (unknown.length) toast(tr("Unknown event, Claude Code may skip it: ", "حدث غير معروف، قد يتجاهله Claude Code: ") + unknown.join(", "), "info");
+                setOpen(false);
               }}>{tr("Apply to draft", "تطبيق على المسودة")}</button>
             </>
           }
         >
-          <textarea rows={18} value={draft} spellCheck={false} onChange={(e) => { setDraft(e.target.value); setErr(null); }} />
-          {err && <div className="warn" style={{ marginTop: 8 }}><span className="i">⚠</span>{err}</div>}
+          <textarea rows={18} dir="ltr" aria-label={tr("Hooks JSON", "JSON المُشغّلات")} value={draft} spellCheck={false} onChange={(e) => { setDraft(e.target.value); setErr(null); }} />
+          {err && <div className="warn" role="alert" style={{ marginTop: 8 }}><span className="i">⚠</span>{err}</div>}
         </Modal>
       )}
     </div>
