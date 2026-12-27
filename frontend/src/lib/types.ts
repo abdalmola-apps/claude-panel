@@ -12,6 +12,9 @@ export interface Settings {
   env?: Record<string, string>;
   enabledPlugins?: Record<string, boolean>;
   extraKnownMarketplaces?: Record<string, any>;
+  syncClaudeAiPlugins?: boolean;
+  skillOverrides?: Record<string, string>;
+  syncClaudeAiSkills?: boolean;
   hooks?: Record<string, any>;
   model?: string;
   effortLevel?: string;
@@ -122,15 +125,38 @@ export interface CatalogEntry {
   sourceType: string;
   location: string;
   readable: boolean;
-  plugins: { name: string; description: string; key: string; enabled: boolean }[];
+  plugins: { name: string; description: string; key: string }[];
+}
+
+export interface InstalledPlugin {
+  id: string;
+  version: string;
+  scope: "user" | "project" | "local" | "managed" | "synced" | "session" | string;
+  enabled: boolean;
+  projectPath?: string;
+  lastUpdated?: string;
+  errors?: string[];
+  notes?: string[];
+  hasUserConfig?: boolean;
+  displayName?: string;
+}
+
+export interface McpServer {
+  name: string;
+  scope: "user" | "local" | "project";
+  project: string;
+  projectPath: string;
+  type: string;
+  target: string;
 }
 
 export interface Skill {
   name: string;
+  key: string; // name used in settings.skillOverrides
   description: string;
   dir: string;
   path: string;
-  source: "user" | "synced" | string;
+  source: "user" | "synced" | "command" | string;
 }
 
 export interface CliResult {

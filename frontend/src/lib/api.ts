@@ -1,4 +1,4 @@
-import type { Agent, CatalogEntry, CliResult, MemoryGroup, Meta, Project, RunningProc, SandboxStats, SandboxStatus, Scope, Session, SessionAgent, Settings, Skill, SystemInfo, Worker } from "./types";
+import type { Agent, CatalogEntry, CliResult, InstalledPlugin, McpServer, MemoryGroup, Meta, Project, RunningProc, SandboxStats, SandboxStatus, Scope, Session, SessionAgent, Settings, Skill, SystemInfo, Worker } from "./types";
 
 async function j<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -111,23 +111,34 @@ export const api = {
       (r) => j<{ ok: boolean; stopped?: number[]; note?: string }>(r)
     ),
 
-  pluginCatalog: () => fetch("/api/plugins/catalog").then((r) => j<{ catalog: CatalogEntry[] }>(r)),
-  installPlugin: (spec: string) =>
-    fetch("/api/plugins/install", { method: "POST", headers: H, body: JSON.stringify({ spec }) }).then(
+  pluginCatalog: () => fetch("/api/plugins/catalog").then((r) => j<{ catalog: CatalogEntry[]; error: string }>(r)),
+  installedPlugins: () => fetch("/api/plugins/installed").then((r) => j<{ plugins: InstalledPlugin[] }>(r)),
+  installPlugin: (spec: string, path?: string) =>
+    fetch("/api/plugins/install", { method: "POST", headers: H, body: JSON.stringify({ spec, path }) }).then(
+      (r) => j<CliResult>(r)
+    ),
+  updatePlugin: (spec: string, path?: string) =>
+    fetch("/api/plugins/update", { method: "POST", headers: H, body: JSON.stringify({ spec, path }) }).then(
       (r) => j<CliResult>(r)
     ),
   addMarketplace: (source: string) =>
     fetch("/api/marketplaces/add", { method: "POST", headers: H, body: JSON.stringify({ source }) }).then(
       (r) => j<CliResult>(r)
     ),
-  uninstallPlugin: (spec: string) =>
-    fetch("/api/plugins/uninstall", { method: "POST", headers: H, body: JSON.stringify({ spec }) }).then(
+  uninstallPlugin: (spec: string, path?: string, keepData = false) =>
+    fetch("/api/plugins/uninstall", { method: "POST", headers: H, body: JSON.stringify({ spec, path, keepData }) }).then(
+      (r) => j<CliResult>(r)
+    ),
+  updateMarketplace: (name: string) =>
+    fetch("/api/marketplaces/update", { method: "POST", headers: H, body: JSON.stringify({ name }) }).then(
       (r) => j<CliResult>(r)
     ),
   removeMarketplace: (name: string) =>
     fetch("/api/marketplaces/remove", { method: "POST", headers: H, body: JSON.stringify({ name }) }).then(
       (r) => j<CliResult>(r)
     ),
+
+  mcpServers: () => fetch("/api/mcp").then((r) => j<{ servers: McpServer[]; unreadable: string[] }>(r)),
 
   generateHook: (prompt: string) =>
     fetch("/api/hooks/generate", { method: "POST", headers: H, body: JSON.stringify({ prompt }) }).then(
