@@ -194,133 +194,235 @@ def _settings_scope_ok(p: Path) -> Path:
     return rp
 
 
-def _parse_frontmatter(text: str) -> tuple[dict, str]:
-    """Return (frontmatter dict, body). Tolerant of the simple YAML subset used
-    by agent and memory files: inline `key: value`, one level of nesting
-    (metadata: / type:), AND block-list form
+_FM_KEY = re.compile(r"^([^\s#\-][^:]*?)\s*:(.*)$")
+_FM_BLOCK_SCALAR = re.compile(r"^([>|])(?:([1-9])[+-]?|[+-]([1-9])?)?\s*(?:#.*)?$")
+_FM_DQ = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', re.DOTALL)
+_FM_SQ = re.compile(r"^'((?:[^']|'')*)'\s*(?:#.*)?$", re.DOTALL)
+_FM_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b",
+               "e": "\x1b", "f": "\f", "v": "\v", "N": "\x85", "_": "\xa0",
+               "L": "\u2028", "P": "\u2029"}
 
-        tools:
-          - Read
-          - Grep
 
-    An empty-valued key becomes a list if `- item` lines follow it, a dict if
-    nested `key: value` lines follow, else an empty dict."""
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.DOTALL)
-    if not m:
-        return {}, text
-    raw, body = m.group(1), m.group(2)
-    fm: dict = {}
-    parent: str | None = None
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        indented = line[0] in " \t"
-        stripped = line.strip()
-        # block-list item under a parent key
-        if indented and parent is not None and stripped.startswith("- "):
-            if not isinstance(fm.get(parent), list):
-                fm[parent] = []
-            fm[parent].append(stripped[2:].strip())
-            continue
-        if ":" not in line:
-            continue
-        key, val = line.split(":", 1)
-        key, val = key.strip(), val.strip()
-        if indented and parent is not None:
-            if not isinstance(fm.get(parent), dict):
-                fm[parent] = {}
-            fm[parent][key] = val
-            continue
-        if val == "":
-            parent = key
-            fm[key] = {}  # provisional — becomes list/dict if children follow
+def _split_frontmatter(text: str) -> tuple[str, str, str] | None:
+    """(opening `---` line, raw frontmatter lines, closing `---` line + body).
+    Joining the three gives back the text exactly. None without frontmatter."""
+    m = re.match(r"\A(---[ \t]*\n)(.*?)(^---[ \t]*(?:\n.*)?)\Z", text, re.DOTALL | re.MULTILINE)
+    return (m.group(1), m.group(2), m.group(3)) if m else None
+
+
+def _fm_blocks(raw: str) -> list[tuple[str | None, list[str]]]:
+    """Group raw frontmatter lines by top-level key. Everything that is not a
+    new key (indented, `- item`, blank, comment) belongs to the block above it."""
+    blocks: list[tuple[str | None, list[str]]] = []
+    for line in raw.removesuffix("\n").split("\n") if raw else []:
+        m = _FM_KEY.match(line)
+        if m:
+            blocks.append((m.group(1).strip("\"'"), [line]))
+        elif blocks:
+            blocks[-1][1].append(line)
         else:
-            parent = None
-            fm[key] = val
-    return fm, body
+            blocks.append((None, [line]))
+    return blocks
 
 
-_KNOWN_AGENT_FM = {"name", "description", "tools", "model", "effort", "maxTurns"}
+def _fm_unquote(s: str) -> str:
+    s = s.strip()
+    m = _FM_DQ.match(s)
+    if m:
+        def esc(e: re.Match[str]) -> str:
+            x = e.group(1)
+            return chr(int(x[1:], 16)) if len(x) > 1 else _FM_ESCAPES.get(x, x)
+        try:
+            out = re.sub(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", esc, m.group(1), flags=re.DOTALL)
+        except (ValueError, OverflowError):
+            return s
+        # join \ud83d\ude00 style pairs; a lone surrogate cannot be sent as UTF-8
+        return out.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    m = _FM_SQ.match(s)
+    return m.group(1).replace("''", "'") if m else s
+
+
+def _fm_fold(lines: list[str]) -> str:
+    """YAML folding: a line break is a space, n blank lines are n line breaks."""
+    out, blanks, prev = "", 0, ""
+    for ln in lines:
+        if not ln.strip():
+            blanks += 1
+            continue
+        if out:
+            kept = ln[0] in " \t" or prev[0] in " \t"  # more-indented lines keep their breaks
+            out += "\n" * (blanks + kept) or " "
+        out, blanks, prev = out + ln, 0, ln
+    return out
+
+
+def _fm_value(first: str, rest: list[str]) -> str | list[str] | dict[str, str]:
+    first = first.strip()
+    m = _FM_BLOCK_SCALAR.match(first)
+    if m:
+        digit = m.group(2) or m.group(3)
+        lines: list[str] = []
+        indent = int(digit) if digit else 0
+        for ln in rest:
+            if ln.strip():
+                indent = indent or len(ln) - len(ln.lstrip(" "))
+                if not indent or ln[:indent].strip(" "):
+                    break
+            lines.append(ln[indent:])
+        return (_fm_fold(lines) if m.group(1) == ">" else "\n".join(lines)).rstrip()
+    if not first or first.startswith("#"):
+        kids = [ln for ln in rest if ln.strip() and not ln.lstrip().startswith("#")]
+        if not kids:
+            return {}
+        head = kids[0].strip()
+        indent = len(kids[0]) - len(kids[0].lstrip())
+        if head.startswith("- ") or head == "-":
+            return [_fm_unquote(ln.strip()[2:]) for ln in kids
+                    if ln.strip().startswith("- ") and len(ln) - len(ln.lstrip()) == indent]
+        kids = [ln for ln in kids if ln[0] in " \t"]
+        if not kids:
+            return {}
+        head = kids[0].strip()
+        if re.match(r"""(?:"[^"]*"|'[^']*'|[^"'][^:]*):(?:\s|$)""", head):
+            nested: dict[str, str] = {}
+            for ln in kids:
+                k, sep, v = ln.strip().partition(":")
+                if sep and not k.startswith("- "):
+                    nested[k.strip()] = _fm_unquote(v)
+            return nested
+        first = ""
+    # plain or quoted scalar, possibly continued on indented lines
+    more = [ln.strip() for ln in rest if not ln.strip() or ln[0] in " \t"]
+    return _fm_unquote(_fm_fold([first, *more] if first else more))
+
+
+def _parse_frontmatter(text: str) -> tuple[dict, str]:
+    """Return (frontmatter dict, body). Tolerant reader for the YAML used by
+    agent, skill and memory files. Values are strings (plain, quoted, folded or
+    literal), lists of strings (`- item` lines, indented or not) or a flat dict
+    of nested `key: value` lines. An empty value gives an empty dict. It is for
+    display only: saving an agent keeps the raw lines (see _update_agent_text)."""
+    parts = _split_frontmatter(text)
+    if parts is None:
+        return {}, text
+    fm: dict = {}
+    for key, lines in _fm_blocks(parts[1]):
+        if key is not None:
+            m = _FM_KEY.match(lines[0])
+            fm[key] = _fm_value(m.group(2) if m else "", lines[1:])
+    return fm, parts[2].partition("\n")[2]
+
+
+# frontmatter keys the panel edits, in the order a new file gets them
+_AGENT_FM_KEYS = ("name", "description", "tools", "disallowedTools", "model", "maxTurns",
+                  "effort", "permissionMode", "skills", "memory", "isolation", "background", "color")
+_AGENT_LIST_KEYS = ("tools", "disallowedTools", "skills")
+_AGENT_ENUMS = {
+    "permissionMode": ("default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan", "manual"),
+    "memory": ("user", "project", "local"),
+    "isolation": ("worktree",),
+    "color": ("red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"),
+}
+
+
+def _fm_list(val: object) -> list[str]:
+    """Items of a list field written as a YAML list, `[a, b]` or `a, b`.
+    A comma inside parentheses is part of the item: Agent(a, b)."""
+    if isinstance(val, list):
+        return [x for x in (_fm_unquote(re.sub(r"\s#.*$", "", str(v))) for v in val) if x]
+    if not isinstance(val, str):
+        return []
+    s = re.sub(r"\s#.*$", "", val).strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    items = re.findall(r"(?:\([^)]*\)|[^,])+", s)
+    return [x for x in (_fm_unquote(i) for i in items) if x]
+
+
+def _agent_fields(fm: dict, body: str) -> dict:
+    def text(key: str) -> str:
+        v = fm.get(key)
+        return v if isinstance(v, str) else ""
+
+    def word(key: str) -> str:  # one-word values: a trailing comment is not part of them
+        return re.sub(r"\s#.*$", "", text(key)).strip()
+
+    return {
+        "name": text("name"),
+        "description": text("description"),
+        **{k: _fm_list(fm.get(k)) for k in _AGENT_LIST_KEYS},
+        **{k: word(k) for k in ("model", "maxTurns", "effort", "permissionMode", "memory", "isolation", "color")},
+        "background": word("background").lower() == "true",
+        "body": body.strip(),
+    }
 
 
 def _parse_agent(path: Path) -> dict:
     fm, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
-    tools_raw = fm.get("tools", "")
-    if isinstance(tools_raw, list):
-        tools = [str(t).strip() for t in tools_raw if str(t).strip()]
-    elif tools_raw:
-        tools = [t.strip() for t in str(tools_raw).split(",") if t.strip()]
-    else:
-        tools = []
-    # carry through any frontmatter key the panel doesn't model (color,
-    # permission-mode, disable-model-invocation, …) so a load+Save round-trip
-    # never silently drops it.
-    extra = {k: v for k, v in fm.items() if k not in _KNOWN_AGENT_FM}
     return {
-        "name": fm.get("name", path.stem),
-        "description": fm.get("description", ""),
-        "tools": tools,
-        "model": fm.get("model", ""),
-        "effort": fm.get("effort", ""),
-        "maxTurns": fm.get("maxTurns", ""),
-        "extra": extra,
-        "body": body.strip(),
+        **_agent_fields(fm, body),
+        # keys the panel has no control for; a save leaves their lines untouched
+        "otherKeys": [k for k in fm if k not in _AGENT_FM_KEYS],
         "path": str(path),
         "source": "user",
     }
 
 
-def _emit_fm(lines: list[str], key: str, val) -> None:
-    """Render one frontmatter value in the simple YAML subset we parse back."""
+def _fm_scalar(v: str) -> str:
+    """Plain when YAML reads it back as the same string, else double-quoted."""
+    if (v[:1] in tuple("\"'[]{}>|*&!%@`#,?-:") or re.search(r"[\n\t]|\s#|:\s|:$", v)
+            or re.fullmatch(r"(?i)true|false|null|~|[-+.\d][\d.e_:+-]*", v)):
+        return json.dumps(v, ensure_ascii=False)
+    return v
+
+
+def _fm_field(key: str, val: str | bool | list[str], as_list: bool) -> str | None:
+    """Frontmatter line(s) for one field, or None when it is unset."""
+    if not val:
+        return None
+    if isinstance(val, bool):
+        return f"{key}: true"
     if isinstance(val, list):
-        if not val:
-            return
-        lines.append(f"{key}:")
-        for it in val:
-            lines.append(f"  - {it}")
-    elif isinstance(val, dict):
-        if not val:
-            return
-        lines.append(f"{key}:")
-        for k, v in val.items():
-            lines.append(f"  {k}: {v}")
-    elif val not in (None, ""):
-        lines.append(f"{key}: {str(val).replace(chr(10), ' ')}")
+        if as_list:
+            return "\n".join([f"{key}:", *(f"  - {_fm_scalar(v)}" for v in val)])
+        return f"{key}: {_fm_scalar(', '.join(val))}"
+    return f"{key}: {val if key == 'maxTurns' else _fm_scalar(val)}"
 
 
-def _render_agent(name: str, data: dict) -> str:
-    lines = ["---", f"name: {name}"]
-    desc = (data.get("description") or "").strip().replace("\n", " ")
-    if desc:
-        lines.append(f"description: {desc}")
-    tools = data.get("tools") or []
-    if isinstance(tools, str):  # tolerate a comma-string instead of a list
-        tools = [t.strip() for t in tools.split(",") if t.strip()]
-    if tools:
-        lines.append("tools: " + ", ".join(str(t) for t in tools))
-    if data.get("model"):
-        lines.append(f"model: {data['model']}")
-    mt = data.get("maxTurns")
-    if mt not in (None, "", 0, "0"):
-        try:
-            mt_int = int(str(mt).strip())
-            if mt_int > 0:
-                lines.append(f"maxTurns: {mt_int}")
-        except (TypeError, ValueError):
-            pass
-    if data.get("effort"):
-        lines.append(f"effort: {data['effort']}")
-    # re-emit any carried-through unmodeled frontmatter keys
-    extra = data.get("extra")
-    if isinstance(extra, dict):
-        _reserved = _KNOWN_AGENT_FM | {"body", "path", "source", "dir", "extra"}
-        for k, v in extra.items():
-            if k in _reserved:
-                continue
-            _emit_fm(lines, str(k), v)
-    lines.append("---")
-    body = (data.get("body") or "").strip()
-    return "\n".join(lines) + "\n" + body + "\n"
+def _update_agent_text(text: str, new: dict) -> str:
+    """Apply the edited fields to an agent file. Only the lines of a field whose
+    value changed are rewritten; every other line is kept byte for byte."""
+    parts = _split_frontmatter(text)
+    if parts is None:
+        raise HTTPException(400, "this file has no frontmatter, so it is not an agent")
+    head, raw, rest = parts
+    fm, old_body = _parse_frontmatter(text)
+    old = _agent_fields(fm, old_body)
+    changed: dict[str, str | None] = {
+        k: _fm_field(k, new[k], k == "skills" or isinstance(fm.get(k), list))
+        for k in _AGENT_FM_KEYS if k in new and new[k] != old[k]
+    }
+    out: list[str] = []
+    written: set[str] = set()
+    for key, lines in _fm_blocks(raw):
+        if key is None or key not in changed:
+            out += lines
+            continue
+        val = changed[key]
+        if val is not None and key not in written:
+            out.append(val)
+        written.add(key)
+        # comments and blank lines after a field are not part of it
+        end = len(lines)
+        while end > 1 and (not lines[end - 1].strip() or lines[end - 1].startswith("#")):
+            end -= 1
+        out += lines[end:]
+    out += [v for k, v in changed.items() if v is not None and k not in written]
+    if "body" in new and new["body"] != old["body"]:
+        close = rest.partition("\n")[0]
+        lead = old_body[:len(old_body) - len(old_body.lstrip())] if old["body"] else ""
+        rest = f"{close}\n{lead}{new['body']}\n"
+    return head + "".join(ln + "\n" for ln in out) + rest
 
 
 def _parse_memory_entry(path: Path) -> dict:
@@ -569,7 +671,7 @@ def list_projects():
         "id": str(CLAUDE_DIR), "label": "Global (user)", "isGlobal": True,
         "projectDir": str(HOME), "claudeDir": str(CLAUDE_DIR), "agentDir": str(AGENTS_DIR),
         "hasClaude": True, "hasSettings": SETTINGS.exists(),
-        "agentCount": len(list(AGENTS_DIR.glob("*.md"))) if AGENTS_DIR.exists() else 0,
+        "agentCount": len(_agent_files(AGENTS_DIR)),
     }]
     rows = []
     for pd in _discover_project_dirs():
@@ -580,7 +682,7 @@ def list_projects():
             "id": str(cd), "label": _short(pd), "isGlobal": False,
             "projectDir": str(pd), "claudeDir": str(cd), "agentDir": str(ad),
             "hasClaude": cd.exists(), "hasSettings": sj.exists() or sl.exists(),
-            "agentCount": len(list(ad.glob("*.md"))) if ad.exists() else 0,
+            "agentCount": len(_agent_files(ad)),
         })
     rows.sort(key=lambda r: r["label"].lower())
     return {"projects": out + rows}
@@ -634,52 +736,129 @@ def _agents_dir_ok(p: Path) -> Path:
     return rp
 
 
+def _agent_files(adir: Path) -> dict[Path, str]:
+    """Agent files under adir -> declared name. Claude Code scans subfolders and
+    takes the identity from `name` only; a file without one is just a document."""
+    out: dict[Path, str] = {}
+    for p in sorted(adir.rglob("*.md")) if adir.is_dir() else []:
+        try:
+            fm, _ = _parse_frontmatter(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        name = fm.get("name")
+        if isinstance(name, str) and name:
+            out[p] = name
+    return out
+
+
+def _agent_file_ok(adir: Path, path: object) -> Path:
+    """An existing .md file inside adir, or refuse."""
+    if not isinstance(path, str):
+        raise HTTPException(400, "path must be a string")
+    p = Path(path)
+    if p.suffix != ".md" or adir.resolve() not in p.resolve().parents or p.resolve().suffix != ".md":
+        raise HTTPException(400, "refused: not a .md file inside this agents directory")
+    if not p.is_file():
+        raise HTTPException(404, "agent file not found")
+    return p
+
+
+def _agent_name_ok(name: str, existing: bool) -> None:
+    """Existing files may use any name Claude Code accepts; new ones get a slug
+    because the name is also the filename."""
+    if existing:
+        if not re.fullmatch(r"(?!-)[^:\x00-\x1f\x7f]{1,256}", name):
+            raise HTTPException(400, "invalid agent name (1-256 characters, no ':', no leading '-')")
+    elif not NAME_RE.fullmatch(name):
+        raise HTTPException(400, "invalid agent name (use a-z, 0-9, -, _)")
+
+
+def _clean_agent_fields(name: str, data: dict) -> dict:
+    """The editable fields present in a request body, checked and normalized."""
+    new: dict = {"name": name}
+    for k in _AGENT_LIST_KEYS:
+        if k not in data:
+            continue
+        v = data[k] or []
+        if isinstance(v, str):
+            v = _fm_list(v)
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise HTTPException(400, f"{k} must be a list of strings")
+        # "__custom__" was written by an old picker bug and is not a tool
+        new[k] = [x.strip() for x in v if x.strip() and x.strip() != "__custom__"]
+    for k in ("description", "model", "effort", "body", *_AGENT_ENUMS):
+        if k not in data:
+            continue
+        v = data[k] or ""
+        if not isinstance(v, str):
+            raise HTTPException(400, f"{k} must be a string")
+        new[k] = v.replace("\r\n", "\n").strip()
+    if "maxTurns" in data:
+        new["maxTurns"] = str(data["maxTurns"] or "").strip()
+    if "background" in data:
+        if not isinstance(data["background"], bool):
+            raise HTTPException(400, "background must be true or false")
+        new["background"] = data["background"]
+    return new
+
+
 @app.get("/api/agents")
 def list_agents(dir: str | None = None):
     adir = _agents_dir_ok(Path(dir)) if dir else AGENTS_DIR
     src = "user" if adir.resolve() == AGENTS_DIR.resolve() else "project"
-    if not adir.exists():
-        return {"agents": [], "dir": str(adir)}
-    agents = []
-    for p in sorted(adir.glob("*.md")):
-        a = _parse_agent(p)
-        a["source"] = src
-        agents.append(a)
+    agents = [{**_parse_agent(p), "source": src} for p in _agent_files(adir)]
     return {"agents": agents, "dir": str(adir)}
 
 
-@app.put("/api/agents/{name}")
+@app.put("/api/agents/{name:path}")
 def save_agent(name: str, data: dict = Body(...)):
-    if not NAME_RE.match(name):
-        raise HTTPException(400, "invalid agent name (use a-z, 0-9, -, _)")
+    """Update the file at `path`, or create <name>.md when there is no `path`.
+    `copyFrom` starts a new agent from another file's frontmatter and body."""
     adir = _agents_dir_ok(Path(data["dir"])) if data.get("dir") else AGENTS_DIR
-    # validate body-supplied field shapes before they reach _render_agent
-    tools = data.get("tools")
-    if isinstance(tools, str):
-        data = {**data, "tools": [t.strip() for t in tools.split(",") if t.strip()]}
-    elif tools is not None and not isinstance(tools, list):
-        raise HTTPException(400, "tools must be a list of strings")
-    for fld in ("model", "effort", "description"):
-        v = data.get(fld)
-        if v is not None and not isinstance(v, str):
-            raise HTTPException(400, f"{fld} must be a string")
-    path = adir / f"{name}.md"
-    adir.mkdir(parents=True, exist_ok=True)
+    existing = bool(data.get("path"))
+    _agent_name_ok(name, existing)
+    new = _clean_agent_fields(name, data)
+    if existing:
+        path = _agent_file_ok(adir, data["path"])
+    else:
+        path = adir / f"{name}.md"
+        if path.exists():
+            raise HTTPException(409, f"{path.name} already exists in this directory")
+    source = path if existing else _agent_file_ok(adir, data["copyFrom"]) if data.get("copyFrom") else None
+    # bytes, not read_text: that would hide CRLF and rewrite the line endings
+    text = source.read_bytes().decode("utf-8") if source else "---\n---\n"
+    crlf = "\r\n" in text
+    lf = text.replace("\r\n", "\n")
+    fm, body = _parse_frontmatter(lf)
+    old = _agent_fields(fm, body)
+    if not new.get("description", old["description"]):
+        raise HTTPException(400, "description is required: Claude Code skips an agent without one")
+    for k, allowed in _AGENT_ENUMS.items():
+        if new.get(k) and new[k] != old[k] and new[k] not in allowed:
+            raise HTTPException(400, f"{k} must be one of: {', '.join(allowed)}")
+    if new.get("maxTurns") and new["maxTurns"] != old["maxTurns"] and not re.fullmatch(r"[1-9][0-9]*", new["maxTurns"]):
+        raise HTTPException(400, "maxTurns must be a positive integer")
+    if name != old["name"] or not existing:
+        clash = next((p for p, n in _agent_files(adir).items() if n == name and p.resolve() != path.resolve()), None)
+        if clash:
+            raise HTTPException(409, f"an agent named {name} already exists: {clash}")
+    out = _update_agent_text(lf, new)
+    if out == lf:
+        out = text
+    elif crlf:
+        out = out.replace("\n", "\r\n")
     _backup(path)
-    _atomic_write(path, _render_agent(name, data))
+    _atomic_write(path.resolve(), out)
     return {"ok": True, "path": str(path), "agent": _parse_agent(path)}
 
 
-@app.delete("/api/agents/{name}")
-def delete_agent(name: str, dir: str | None = None):
-    if not NAME_RE.match(name):
-        raise HTTPException(400, "invalid agent name")
+@app.delete("/api/agents/{name:path}")
+def delete_agent(name: str, dir: str | None = None, path: str | None = None):
+    _agent_name_ok(name, bool(path))
     adir = _agents_dir_ok(Path(dir)) if dir else AGENTS_DIR
-    path = adir / f"{name}.md"
-    if not path.exists():
-        raise HTTPException(404, "agent not found")
-    b = _backup(path)
-    path.unlink()
+    target = _agent_file_ok(adir, path or str(adir / f"{name}.md"))
+    b = _backup(target)
+    target.unlink()
     return {"ok": True, "backup": b}
 
 
@@ -1602,7 +1781,7 @@ _AGENT_PROMPT = (
     "  tools        array of tool names it needs (subset of Read, Edit, Write, Grep, "
     "Glob, Bash, WebSearch, WebFetch), or [] to inherit all\n"
     "  model        one of fable, opus, sonnet, haiku, or \"\" to inherit\n"
-    "  effort       low, medium, high, or \"\" to inherit\n"
+    "  effort       low, medium, high, xhigh, max, or \"\" to inherit\n"
     "  body         the system prompt — a few focused markdown paragraphs telling the "
     "agent how to do its job well.\n"
     "Role to design the agent for: "
@@ -1628,8 +1807,9 @@ def _extract_agent_json(text: str):
         return None
     if not isinstance(obj, dict):
         return None
-    name = re.sub(r"[^a-z0-9_-]", "-", str(obj.get("name", "")).lower()).strip("-")
-    if not name or not str(obj.get("body", "")).strip():
+    name = re.sub(r"[^a-z0-9_-]", "-", str(obj.get("name", "")).lower()).strip("-_")[:64]
+    description = str(obj.get("description") or "").strip()[:600]
+    if not name or not description or not str(obj.get("body", "")).strip():
         return None
     tools = obj.get("tools") if isinstance(obj.get("tools"), list) else []
     model = str(obj.get("model", "") or "")
@@ -1643,7 +1823,7 @@ def _extract_agent_json(text: str):
         max_turns = ""
     return {
         "name": name,
-        "description": str(obj.get("description", ""))[:600],
+        "description": description,
         "tools": [str(t) for t in tools][:20],
         "model": model if model in _MODELS_OK else "",
         "effort": effort if effort in _EFFORT_OK else "",

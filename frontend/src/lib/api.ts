@@ -43,8 +43,8 @@ export const api = {
       headers: H,
       body: JSON.stringify({ ...data, dir }),
     }).then((r) => j<{ ok: boolean; agent: Agent }>(r)),
-  deleteAgent: (name: string, dir?: string) =>
-    fetch(`/api/agents/${encodeURIComponent(name)}` + (dir ? `?dir=${encodeURIComponent(dir)}` : ""), {
+  deleteAgent: (name: string, path: string, dir?: string) =>
+    fetch(`/api/agents/${encodeURIComponent(name)}?path=${encodeURIComponent(path)}` + (dir ? `&dir=${encodeURIComponent(dir)}` : ""), {
       method: "DELETE",
     }).then((r) => j<{ ok: boolean }>(r)),
 
