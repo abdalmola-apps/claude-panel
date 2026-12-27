@@ -1489,8 +1489,9 @@ def _claude_text_argv(prompt: str, model: str) -> list[str]:
     return [
         "claude", "-p", prompt, "--model", model, "--permission-mode", "plan",
         "--tools", "", "--strict-mcp-config",
-        # otherwise the user's own SessionStart/Stop/... hooks fire on every run
-        "--settings", '{"disableAllHooks": true}',
+        # otherwise the user's own SessionStart/Stop/... hooks fire on every run, and
+        # the built-in artifacts MCP server still loads under --strict-mcp-config
+        "--settings", '{"disableAllHooks": true, "enableArtifact": false}',
         "--no-session-persistence",
     ]
 
@@ -1574,6 +1575,9 @@ def _extract_json_object(text: str):
         return None
     if not isinstance(obj, dict):
         return None
+    # models often answer in the settings.json shape, {"hooks": {...}}
+    if isinstance(obj.get("hooks"), dict):
+        obj = obj["hooks"]
     # keep only recognised events and well-formed groups so junk never reaches the draft
     clean = {}
     for event, groups in obj.items():

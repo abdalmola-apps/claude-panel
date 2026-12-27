@@ -375,7 +375,7 @@ export function HooksPage() {
             </>
           }
         >
-          <textarea rows={18} value={draft} spellCheck={false} onChange={(e) => { setDraft(e.target.value); setErr(null); }} />
+          <textarea rows={18} dir="ltr" aria-label={tr("Hooks JSON", "JSON المُشغّلات")} value={draft} spellCheck={false} onChange={(e) => { setDraft(e.target.value); setErr(null); }} />
           {err && <div className="warn" role="alert" style={{ marginTop: 8 }}><span className="i">⚠</span>{err}</div>}
         </Modal>
       )}
