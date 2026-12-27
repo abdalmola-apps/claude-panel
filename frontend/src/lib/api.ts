@@ -1,4 +1,4 @@
-import type { Agent, CatalogEntry, CliResult, MemoryGroup, Meta, Project, RunningProc, SandboxStats, SandboxStatus, Scope, Session, SessionAgent, Settings, Skill, SystemInfo, Worker } from "./types";
+import type { Agent, CatalogEntry, CliResult, FinishedSession, MemoryGroup, Meta, Project, RunningProc, SandboxStats, SandboxStatus, Scope, Session, SessionAgent, Settings, Skill, SystemInfo, Worker } from "./types";
 
 async function j<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -48,10 +48,10 @@ export const api = {
       method: "DELETE",
     }).then((r) => j<{ ok: boolean }>(r)),
 
-  getMemory: () => fetch("/api/memory").then((r) => j<{ groups: MemoryGroup[] }>(r)),
+  getMemory: () => fetch("/api/memory").then((r) => j<{ groups: MemoryGroup[]; customDirs: { settings: string; dir: string }[] }>(r)),
   saveMemory: (path: string, content: string) =>
     fetch("/api/memory", { method: "PUT", headers: H, body: JSON.stringify({ path, content }) }).then(
-      (r) => j<{ ok: boolean }>(r)
+      (r) => j<{ ok: boolean; frontmatterKept: boolean }>(r)
     ),
   deleteMemory: (path: string) =>
     fetch("/api/memory/delete", { method: "POST", headers: H, body: JSON.stringify({ path }) }).then(
@@ -68,15 +68,19 @@ export const api = {
 
   sessions: (offset = 0, limit = 20) =>
     fetch(`/api/sessions?offset=${offset}&limit=${limit}`).then(
-      (r) => j<{ sessions: Session[]; running: RunningProc[]; total: number; offset: number; limit: number; workingTotal: number }>(r)
+      (r) => j<{ sessions: Session[]; running: RunningProc[]; total: number; offset: number; limit: number; workingTotal: number; source: "agents" | "ps" }>(r)
     ),
 
-  activity: () => fetch("/api/activity").then((r) => j<{ workers: Worker[]; count: number; now: string }>(r)),
+  activity: () => fetch("/api/activity").then((r) => j<{ workers: Worker[]; count: number; finished: FinishedSession[]; source: "agents" | "ps"; now: string }>(r)),
   sessionAgents: (session: string) =>
     fetch(`/api/activity/agents?session=${encodeURIComponent(session)}`).then((r) => j<{ agents: SessionAgent[]; total: number; working: number; waiting: number; hold: number }>(r)),
-  stopSession: (pid: number | string) =>
-    fetch("/api/sessions/stop", { method: "POST", headers: H, body: JSON.stringify({ pid }) }).then(
-      (r) => j<{ ok: boolean; pid?: number; signal?: string; note?: string }>(r)
+  stopSession: (target: { id: string } | { pid: number }) =>
+    fetch("/api/sessions/stop", { method: "POST", headers: H, body: JSON.stringify(target) }).then(
+      (r) => j<{ ok: boolean; id?: string; pid?: number; signal?: string; note?: string }>(r)
+    ),
+  respawnSession: (id: string) =>
+    fetch("/api/sessions/respawn", { method: "POST", headers: H, body: JSON.stringify({ id }) }).then(
+      (r) => j<{ ok: boolean; id: string }>(r)
     ),
 
   listWorkflows: (claudeDir?: string) =>

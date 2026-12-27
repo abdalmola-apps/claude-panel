@@ -26,9 +26,10 @@ function kb(n: number): string {
 
 export function SessionsPage() {
   const tr = useT();
-  const { pollMs, dataSaver } = useStore();
+  const { pollMs, dataSaver, toast } = useStore();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [running, setRunning] = useState<RunningProc[]>([]);
+  const [source, setSource] = useState<"agents" | "ps">("agents");
   const [total, setTotal] = useState(0);
   const [workingTotal, setWorkingTotal] = useState(0);
   const [page, setPage] = useState(0);
@@ -43,6 +44,7 @@ export function SessionsPage() {
       const r = await api.sessions(p * PAGE, PAGE);
       setSessions(r.sessions);
       setRunning(r.running);
+      setSource(r.source);
       setTotal(r.total);
       setWorkingTotal(r.workingTotal);
       setConnLost(false);
@@ -58,11 +60,24 @@ export function SessionsPage() {
     // eslint-disable-next-line
   }, [auto, page, pollMs]);
 
+  // a live interactive session is already open in a terminal: nothing to resume
+  const resumeCommand = (s: Session): string | null =>
+    s.bgId ? `claude attach ${s.bgId}` : s.live ? null : `claude --resume ${s.id}`;
+  const copy = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      toast(tr("Copied: ", "تم النسخ: ") + cmd, "ok");
+    } catch {
+      toast(tr("Could not copy. Run: ", "تعذّر النسخ. نفّذ: ") + cmd, "err");
+    }
+  };
+
   const pageCount = Math.max(1, Math.ceil(total / PAGE));
   const t = q.trim().toLowerCase();
   // search filters the current page; clear paging intent is server-side otherwise
   const filtered = t
     ? sessions.filter((s) =>
+        s.name.toLowerCase().includes(t) ||
         s.title.toLowerCase().includes(t) ||
         s.project.toLowerCase().includes(t) ||
         s.projectDir.toLowerCase().includes(t) ||
@@ -73,7 +88,7 @@ export function SessionsPage() {
     <div className="main-inner" style={{ maxWidth: 1080 }}>
       <div className="page-head">
         <h1>{tr("Sessions", "الجلسات")}</h1>
-        <p>{tr("Claude Code sessions from", "جلسات Claude Code من")} <code className="mono">~/.claude/projects</code>. {total} {tr("total", "إجمالي")} · {workingTotal} {tr("active now", "نشِط الآن")} · {running.length} {tr("process(es) running", "عملية/عمليات قيد التشغيل")}.</p>
+        <p>{tr("Claude Code sessions from", "جلسات Claude Code من")} <code className="mono">~/.claude/projects</code>. {total} {tr("total", "إجمالي")} · {workingTotal} {tr("active now", "نشِط الآن")} · {running.length} {tr("session(s) running", "جلسة/جلسات قيد التشغيل")}.</p>
       </div>
 
       {connLost && (
@@ -81,7 +96,7 @@ export function SessionsPage() {
       )}
 
       <div style={{ display: "flex", gap: 10, marginBottom: 14, alignItems: "center" }}>
-        <input type="text" placeholder={tr("Search this page by prompt, project, or id…", "ابحث في هذه الصفحة بالموجّه أو المشروع أو المعرّف…")} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 400 }} />
+        <input type="text" placeholder={tr("Search this page by name, prompt, project, or id…", "ابحث في هذه الصفحة بالاسم أو الموجّه أو المشروع أو المعرّف…")} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 400 }} />
         <label style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-2)", fontSize: 12, userSelect: "none", cursor: "pointer" }}>
           <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} style={{ width: "auto" }} /> {tr("auto-refresh", "تحديث تلقائي")}
         </label>
@@ -89,14 +104,18 @@ export function SessionsPage() {
       </div>
 
       {running.length > 0 && (
-        <Card title={tr("Running now", "قيد التشغيل الآن")} sub={tr("processes matching “claude”", "العمليات المطابقة لـ ”claude“")}>
+        <Card title={tr("Running now", "قيد التشغيل الآن")} sub={source === "agents"
+          ? tr("reported by claude agents", "وفق ما يبلّغ عنه claude agents")
+          : tr("from the process list: claude agents is unavailable, so names and status are missing", "من قائمة العمليات: الأمر claude agents غير متاح، لذا لا تتوفر الأسماء والحالة")}>
           {running.map((p) => (
-            <div className="plug" key={String(p.pid)}>
+            <div className="plug" key={p.key}>
               <div className="meta">
-                <div className="nm">pid {p.pid} · {tr("up", "تشغيل")} {uptime(p.uptimeSec)}</div>
+                <div className="nm">{p.name && <>{p.name} · </>}{p.pid !== null ? <>pid {p.pid} · </> : null}{p.kind === "background" && <>{tr("background", "في الخلفية")} · </>}{tr("up", "تشغيل")} {uptime(p.uptimeSec)}</div>
                 <div className="src mono">{p.cwd || tr("(cwd unknown)", "(مسار العمل غير معروف)")}</div>
               </div>
-              <span className="badge allow">● {tr("live", "نشِط")}</span>
+              {p.status === "waiting"
+                ? <span className="badge ask">{tr("needs input", "بانتظارك")}</span>
+                : <span className="badge allow">● {tr("live", "نشِط")}</span>}
             </div>
           ))}
         </Card>
@@ -108,21 +127,31 @@ export function SessionsPage() {
           {loading && <div className="loading">{tr("Loading…", "جارٍ التحميل…")}</div>}
           {!loading && filtered.length === 0 && <div className="empty-state">{tr("No sessions", "لا جلسات")}{t ? tr(" match your search on this page", " مطابقة لبحثك في هذه الصفحة") : ""}.</div>}
           {filtered.map((s) => (
-            <div key={s.path} className="row" style={{ padding: "11px 16px", gap: 12 }}>
-              <div style={{ width: 70, flexShrink: 0 }}>
+            <div key={s.path} className="row" style={{ padding: "11px 16px", gap: 12, flexWrap: "wrap" }}>
+              <div style={{ width: 100, flexShrink: 0, whiteSpace: "nowrap" }}>
                 {s.working ? <span className="badge allow">● {tr("working", "يعمل")}</span>
+                  : s.waiting ? <span className="badge ask">{tr("needs input", "بانتظارك")}</span>
                   : s.live ? <span className="badge ask">{tr("live", "نشِط")}</span>
                   : <span className="badge neutral">{tr("idle", "خامل")}</span>}
               </div>
-              <div className="label" style={{ minWidth: 0 }}>
-                <div className="t" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{s.title}</div>
+              <div className="label" style={{ minWidth: 180 }}>
+                <div className="t" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{s.name || s.title}</div>
+                {s.name && s.name !== s.title && <div className="d" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{s.title}</div>}
                 <div className="d mono" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                   {s.project} · <span style={{ opacity: 0.7 }}>{s.id.slice(0, 8)}</span>
                 </div>
               </div>
-              <div className="control" style={{ gap: 14, color: "var(--muted)", fontSize: 11.5, flexShrink: 0 }}>
+              <div className="control" style={{ marginInlineStart: "auto", gap: 14, color: "var(--muted)", fontSize: 11.5, flexShrink: 0 }}>
                 <span title={tr("events", "الأحداث")}>{s.events >= 0 ? `${s.events} ${tr("ev", "حدث")}` : kb(s.size)}</span>
                 <span style={{ width: 66, textAlign: "end" }}>{ago(s.ageSec)}</span>
+                <span style={{ minWidth: 104, textAlign: "end" }}>{(() => {
+                  const cmd = resumeCommand(s);
+                  return cmd && (
+                    <button className="btn ghost sm" title={cmd} aria-label={`${s.bgId ? tr("Copy attach command", "نسخ أمر الاتصال بالجلسة") : tr("Copy resume command", "نسخ أمر الاستئناف")}: ${s.name || s.title}`} onClick={() => copy(cmd)}>
+                      {s.bgId ? tr("Copy attach", "نسخ الاتصال") : tr("Copy resume", "نسخ الاستئناف")}
+                    </button>
+                  );
+                })()}</span>
               </div>
             </div>
           ))}

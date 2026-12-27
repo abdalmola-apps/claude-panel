@@ -22,8 +22,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, TypeVar
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -324,14 +327,25 @@ def _render_agent(name: str, data: dict) -> str:
 
 
 def _parse_memory_entry(path: Path) -> dict:
-    fm, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    fm, body = _parse_frontmatter(text)
     meta = fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {}
+
+    def pick(key: str) -> str:
+        for src in (meta, fm):  # older files keep these at the top level
+            val = src.get(key)
+            if isinstance(val, str) and val.strip("\"' "):
+                return val.strip("\"' ")
+        return ""
+
     return {
         "file": path.name,
         "name": fm.get("name", path.stem),
         "description": fm.get("description", ""),
-        "type": (meta or {}).get("type", ""),
+        "type": pick("type"),
+        "modified": pick("modified"),
         "body": body.strip(),
+        "raw": text,
         "path": str(path),
     }
 
@@ -686,6 +700,22 @@ def delete_agent(name: str, dir: str | None = None):
 # --------------------------------------------------------------------------- #
 # memory
 # --------------------------------------------------------------------------- #
+def _auto_memory_dirs() -> list[dict]:
+    """Settings files that set autoMemoryDirectory, so memories live elsewhere."""
+    files = [SETTINGS]
+    for d in sorted(_discover_claude_dirs()):
+        files += [d / "settings.json", d / "settings.local.json"]
+    out = []
+    for f in files:
+        try:
+            val = json.loads(f.read_text(encoding="utf-8")).get("autoMemoryDirectory")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(val, str) and val.strip():
+            out.append({"settings": str(f), "dir": val})
+    return out
+
+
 @app.get("/api/memory")
 def get_memory():
     groups = []
@@ -704,7 +734,21 @@ def get_memory():
                 "indexPath": str(md),
                 "entries": entries,
             })
-    return {"groups": groups}
+    return {"groups": groups, "customDirs": _auto_memory_dirs()}
+
+
+_FM_BLOCK_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n(?:[ \t]*\r?\n)*|\Z)", re.DOTALL)
+
+
+def _keep_frontmatter(path: Path, content: str) -> str:
+    """Put the file's own frontmatter back when an edit arrives without one."""
+    if path.name == "MEMORY.md" or content.startswith("---") or not path.exists():
+        return content
+    m = _FM_BLOCK_RE.match(path.read_bytes().decode("utf-8", "replace"))
+    if not m:
+        return content
+    block = m.group(0)
+    return block + ("" if block.endswith("\n") else "\n") + content
 
 
 @app.put("/api/memory")
@@ -716,9 +760,10 @@ def put_memory(payload: dict = Body(...)):
     path = _jail(Path(raw_path))
     if "memory" not in path.parts or not str(path).endswith(".md"):
         raise HTTPException(400, "refused: not a memory .md file")
+    text = _keep_frontmatter(path, content)
     _backup(path)
-    _atomic_write(path, content)
-    return {"ok": True, "path": str(path)}
+    _atomic_write(path, text)
+    return {"ok": True, "path": str(path), "frontmatterKept": text != content}
 
 
 # --------------------------------------------------------------------------- #
@@ -743,44 +788,191 @@ def list_backups():
 # --------------------------------------------------------------------------- #
 # sessions
 # --------------------------------------------------------------------------- #
-def _running_claude() -> list[dict]:
-    procs: list[dict] = []
+_BG_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+_LIVE_TTL = 3.0
+_live_lock = threading.Lock()
+_live_cache: tuple[float, list[dict], str] | None = None
+
+# `claude <word>` processes that are utilities, not sessions
+_CLAUDE_UTILITY = {
+    "accept-program", "agents", "attach", "auth", "auto-mode", "daemon", "doctor",
+    "gateway", "import", "install", "kill", "logs", "mcp", "plugin", "plugins",
+    "purge", "respawn", "rm", "setup-token", "stop", "ultrareview", "update",
+    "upgrade", "--version", "-v", "--help", "-h",
+}
+
+
+def _encode_cwd(cwd: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def _live_from_agents() -> list[dict] | None:
+    """Sessions from `claude agents --json --all`, or None if it is unavailable
+    (old CLI, disableAgentView, timeout)."""
+    try:
+        r = subprocess.run(
+            ["claude", "agents", "--json", "--all"], cwd=str(HOME),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(rows, list):
+        return None
+
+    def text(row: dict, key: str) -> str:
+        return row[key] if isinstance(row.get(key), str) else ""
+
+    now = time.time()
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind, state = text(row, "kind"), text(row, "state")
+        pid = row.get("pid") if type(row.get("pid")) is int else None
+        bg_id = text(row, "id") if kind == "background" else ""
+        if pid is None and not bg_id:
+            continue
+        cli_status = text(row, "status")
+        if cli_status == "busy":
+            status = "working"
+        elif cli_status == "waiting" or state == "blocked":
+            status = "waiting"
+        elif not cli_status and state == "working":
+            status = "working"
+        else:
+            status = "idle"
+        started = row.get("startedAt")
+        cwd = text(row, "cwd")
+        out.append({
+            "key": f"bg-{bg_id}" if bg_id else f"pid-{pid}",
+            "pid": pid,
+            "uptimeSec": max(0, int(now - started / 1000)) if isinstance(started, (int, float)) else 0,
+            "cwd": cwd,
+            "encoded": _encode_cwd(cwd),
+            "kind": kind,
+            "bgId": bg_id,
+            "sessionId": text(row, "sessionId"),
+            "name": text(row, "name"),
+            "state": state,
+            "waitingFor": text(row, "waitingFor"),
+            "status": status,
+            "live": pid is not None or state in ("working", "blocked"),
+        })
+    return out
+
+
+def _live_from_ps() -> list[dict]:
+    """Fallback without `claude agents`: no session id, name or status."""
     try:
         out = subprocess.run(
             ["ps", "-eo", "pid=,etimes=,args="],
             capture_output=True, text=True, timeout=5,
         ).stdout
-    except Exception:
-        return procs
+    except (OSError, subprocess.SubprocessError):
+        return []
+    procs: list[dict] = []
     for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3:
+        parts = line.split()
+        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit()):
             continue
-        pid, etimes, args = parts
-        low = args.lower()
-        if "claude" not in low:
+        argv = parts[2:]
+        if os.path.basename(argv[0]) != "claude" or "--chrome-native-host" in argv:
             continue
-        if any(x in low for x in ("claude-control", "uvicorn", "app:app", "/api/", "ps -eo", "grep ")):
+        if len(argv) > 1 and argv[1] in _CLAUDE_UTILITY:
             continue
         try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except Exception:
-            cwd = ""
-        if not cwd or cwd.startswith(("/proc", "/dev", "/sys")):
-            continue  # helper/child process, not a real session working dir
+            cwd = os.readlink(f"/proc/{parts[0]}/cwd")
+        except OSError:
+            continue
         procs.append({
-            "pid": int(pid) if pid.isdigit() else pid,
-            "uptimeSec": int(etimes) if etimes.isdigit() else 0,
-            "cwd": cwd,
-            "encoded": cwd.replace("/", "-"),
+            "key": f"pid-{parts[0]}", "pid": int(parts[0]), "uptimeSec": int(parts[1]),
+            "cwd": cwd, "encoded": _encode_cwd(cwd), "kind": "", "bgId": "",
+            "sessionId": "", "name": "", "state": "", "waitingFor": "", "status": "",
+            "live": True,
         })
-    # collapse a session's child processes: one entry per working directory
-    by_cwd: dict[str, dict] = {}
-    for p in procs:
-        cur = by_cwd.get(p["cwd"])
-        if cur is None or p["uptimeSec"] > cur["uptimeSec"]:
-            by_cwd[p["cwd"]] = p
-    return sorted(by_cwd.values(), key=lambda p: -p["uptimeSec"])
+    return procs
+
+
+def _live_sessions(fresh: bool = False) -> tuple[list[dict], str]:
+    """(entries, source) where source is "agents" or "ps". Entries with
+    live=False are finished background sessions."""
+    global _live_cache
+    with _live_lock:
+        if not fresh and _live_cache and time.monotonic() - _live_cache[0] < _LIVE_TTL:
+            return _live_cache[1], _live_cache[2]
+        rows = _live_from_agents()
+        source = "ps" if rows is None else "agents"
+        entries = sorted(_live_from_ps() if rows is None else rows, key=lambda e: -e["uptimeSec"])
+        _live_cache = (time.monotonic(), entries, source)
+        return entries, source
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _transcript_for(entry: dict, entries: list[dict]) -> Path | None:
+    """The transcript of a live entry. Without a session id (ps fallback) the
+    newest file in the folder is used, but only if one session runs there:
+    otherwise it would be a guess which one a Stop button acts on."""
+    sid = entry["sessionId"]
+    if sid:
+        hits = list(PROJECTS_DIR.glob(f"*/{sid}.jsonl")) if _SESSION_ID_RE.match(sid) else []
+    elif entry["bgId"] or sum(e["encoded"] == entry["encoded"] for e in entries) != 1:
+        hits = []
+    else:
+        hits = list((PROJECTS_DIR / entry["encoded"]).glob("*.jsonl"))
+    return max(hits, key=_mtime, default=None)
+
+
+T = TypeVar("T")
+
+# transcripts reach many MB and the pages poll every few seconds
+_file_cache: dict[tuple[str, str], tuple[tuple[int, int], object]] = {}
+
+
+def _cached_by_stat(path: Path, fn: Callable[[Path], T]) -> T:
+    try:
+        st = path.stat()
+    except OSError:
+        return fn(path)
+    key, stamp = (fn.__name__, str(path)), (st.st_mtime_ns, st.st_size)
+    hit = _file_cache.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]  # type: ignore[return-value]
+    val = fn(path)
+    if len(_file_cache) >= 512:
+        _file_cache.clear()
+    _file_cache[key] = (stamp, val)
+    return val
+
+
+def _session_name(path: Path) -> str:
+    """Name set by the user, else the agent name, else the generated title.
+    The transcript format is internal to Claude Code, so "" is a normal result."""
+    fields = {"custom-title": "customTitle", "agent-name": "agentName", "ai-title": "aiTitle"}
+    found: dict[str, str] = {}
+    for ln in _tail_lines(path):
+        if not any(f'"{typ}"' in ln for typ in fields):
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        typ = obj.get("type") if isinstance(obj, dict) else None
+        if typ in fields and isinstance(obj.get(fields[typ]), str):
+            found[typ] = obj[fields[typ]].strip()
+    return next((found[t] for t in fields if found.get(t)), "")[:160]
+
+
+def _is_injected(obj: dict) -> bool:
+    """User rows that Claude Code wrote itself, not a prompt somebody typed."""
+    return bool(obj.get("isMeta") or obj.get("isCompactSummary") or obj.get("isSidechain"))
 
 
 def _decode_cwd(name: str) -> str:
@@ -798,6 +990,8 @@ def _session_title(path: Path) -> str:
                 try:
                     obj = json.loads(line)
                 except Exception:
+                    continue
+                if _is_injected(obj):
                     continue
                 msg = obj.get("message") or {}
                 if obj.get("type") == "user" or msg.get("role") == "user":
@@ -838,8 +1032,13 @@ def _count_lines(path: Path, max_bytes: int = 25 * 1024 * 1024) -> int:
 @app.get("/api/sessions")
 def get_sessions(limit: int = 20, offset: int = 0):
     now = datetime.now().timestamp()
-    running = _running_claude()
-    live_dirs = {p["encoded"] for p in running if p["encoded"]}
+    entries, source = _live_sessions()
+    running = []
+    for e in entries:
+        if e["live"]:
+            jf = _transcript_for(e, entries)
+            running.append({**e, "name": (_cached_by_stat(jf, _session_name) if jf else "") or e["name"]})
+    by_sid = {e["sessionId"]: e for e in entries if e["sessionId"]}
     files = []
     if PROJECTS_DIR.exists():
         for jf in PROJECTS_DIR.glob("*/*.jsonl"):
@@ -849,17 +1048,28 @@ def get_sessions(limit: int = 20, offset: int = 0):
                 continue
             files.append((st.st_mtime, st.st_size, jf))
     files.sort(key=lambda x: x[0], reverse=True)
-    # newest live file per running-cwd (cheap: just stat/sort above)
-    newest_live: dict[str, Path] = {}
-    for mt, sz, jf in files:
-        d = jf.parent.name
-        if d in live_dirs and d not in newest_live:
-            newest_live[d] = jf
+    # ps fallback: nothing links a process to a file, so the N newest files of a
+    # folder with N processes count as live
+    slots: dict[str, int] = {}
+    ps_live: set[Path] = set()
+    if source == "ps":
+        for e in running:
+            slots[e["encoded"]] = slots.get(e["encoded"], 0) + 1
+        for _, _, jf in files:
+            if slots.get(jf.parent.name, 0) > 0:
+                slots[jf.parent.name] -= 1
+                ps_live.add(jf)
+
+    def is_working(mt: float, jf: Path) -> bool:
+        e = by_sid.get(jf.stem)
+        return e["live"] and e["status"] == "working" if e else (now - mt) < 120
+
     offset = max(0, offset)
     window = files[offset: offset + max(1, limit)]
     sessions = []
     for mt, sz, jf in window:  # heavy parsing (title/line-count) only for this page
         d = jf.parent.name
+        e = by_sid.get(jf.stem)
         sessions.append({
             "id": jf.stem,
             "projectDir": d,
@@ -869,13 +1079,16 @@ def get_sessions(limit: int = 20, offset: int = 0):
             "ageSec": int(now - mt),
             "size": sz,
             "events": _count_lines(jf),
+            "name": _cached_by_stat(jf, _session_name) or (e["name"] if e else ""),
             "title": _session_title(jf),
-            "working": (now - mt) < 120,
-            "live": d in live_dirs and newest_live.get(d) == jf,
+            "working": is_working(mt, jf),
+            "live": e["live"] if e else jf in ps_live,
+            "waiting": bool(e and e["live"] and e["status"] == "waiting"),
+            "bgId": e["bgId"] if e else "",
         })
-    working_total = sum(1 for mt, sz, jf in files if (now - mt) < 120)
+    working_total = sum(1 for mt, sz, jf in files if is_working(mt, jf))
     return {
-        "sessions": sessions, "running": running,
+        "sessions": sessions, "running": running, "source": source,
         "total": len(files), "offset": offset, "limit": limit,
         "workingTotal": working_total,
     }
@@ -887,11 +1100,22 @@ def get_sessions(limit: int = 20, offset: int = 0):
 _TOOL_PHASE = {
     "Edit": "Implementing", "Write": "Implementing", "NotebookEdit": "Implementing",
     "MultiEdit": "Implementing",
-    "Bash": "Running / testing",
+    "Artifact": "Implementing",
+    "Bash": "Running / testing", "Monitor": "Running / testing",
+    "PowerShell": "Running / testing", "REPL": "Running / testing",
     "Read": "Exploring", "Grep": "Exploring", "Glob": "Exploring", "LS": "Exploring",
+    "LSP": "Exploring", "ToolSearch": "Exploring",
+    "ListMcpResourcesTool": "Exploring", "ReadMcpResourceTool": "Exploring",
     "WebFetch": "Researching", "WebSearch": "Researching",
     "Task": "Delegating", "Agent": "Delegating",
+    "Workflow": "Delegating", "SendMessage": "Delegating",
+    "EnterPlanMode": "Planning", "ExitPlanMode": "Planning", "TodoWrite": "Planning",
+    "TaskCreate": "Planning", "TaskUpdate": "Planning",
 }
+
+
+def _tool_phase(name: str) -> str | None:
+    return "Using MCP" if name.startswith("mcp__") else _TOOL_PHASE.get(name)
 
 
 def _content_text(content) -> str:
@@ -914,7 +1138,8 @@ def _tail_lines(path: Path, max_bytes: int = 256 * 1024) -> list[str]:
                 f.seek(size - max_bytes)
                 f.readline()  # drop the partial first line
             data = f.read()
-        return data.decode("utf-8", "ignore").splitlines()
+        # not splitlines(): JSON strings may hold a raw U+2028, which it splits on
+        return data.decode("utf-8", "ignore").split("\n")
     except Exception:
         return []
 
@@ -927,8 +1152,12 @@ def _session_activity(path: Path) -> dict:
     steps: list[dict] = []
     last_subagent = None
     model = ""
-    tin = tout = 0
-    for ln in _tail_lines(path):
+    tin = 0
+    out_by_id: dict[str, int] = {}
+    open_questions: set[str] = set()
+    for i, ln in enumerate(_tail_lines(path, 2 * 1024 * 1024)):
+        if '"type":"assistant"' not in ln and '"type":"user"' not in ln:
+            continue
         try:
             obj = json.loads(ln)
         except Exception:
@@ -938,6 +1167,11 @@ def _session_activity(path: Path) -> dict:
         role = msg.get("role")
         content = msg.get("content")
         if typ == "user" or role == "user":
+            if open_questions and isinstance(content, list):
+                open_questions -= {c.get("tool_use_id") for c in content
+                                   if isinstance(c, dict) and c.get("type") == "tool_result"}
+            if _is_injected(obj):
+                continue
             t = _content_text(content).strip()
             if t and not t.startswith("<") and "caveat" not in t.lower()[:30]:
                 last_user = t[:240]
@@ -951,7 +1185,9 @@ def _session_activity(path: Path) -> dict:
                            + usage.get("cache_creation_input_tokens", 0))
                 if full_in:
                     tin = full_in           # last turn's real context footprint
-                tout += usage.get("output_tokens", 0)  # cumulative output over the tail
+                # one message spans several rows that repeat its usage
+                mid = msg.get("id") or f"row-{i}"
+                out_by_id[mid] = max(out_by_id.get(mid, 0), usage.get("output_tokens") or 0)
             if isinstance(content, list):
                 for c in content:
                     if not isinstance(c, dict):
@@ -974,13 +1210,31 @@ def _session_activity(path: Path) -> dict:
                             desc = inp.get("description") or (inp.get("prompt") or "")
                             detail = (st + (": " if st and desc else "") + desc)
                             last_subagent = {"type": st, "task": (inp.get("description") or inp.get("prompt") or "")[:200]}
+                        elif name == "Workflow":
+                            detail = inp.get("name") or inp.get("description") or inp.get("scriptPath") or ""
+                        elif name == "Skill":
+                            detail = f"{inp.get('skill') or ''} {inp.get('args') or ''}".strip()
+                        elif name == "Monitor":
+                            detail = inp.get("description") or inp.get("command") or ""
+                        elif name == "SendMessage":
+                            detail = ": ".join(str(v) for v in (inp.get("to"), inp.get("summary")) if v)
+                        elif name == "ToolSearch":
+                            detail = inp.get("query") or ""
+                        elif name == "TaskCreate":
+                            detail = inp.get("subject") or ""
+                        elif name == "AskUserQuestion":
+                            if isinstance(c.get("id"), str):
+                                open_questions.add(c["id"])
+                            qs = inp.get("questions")
+                            if isinstance(qs, list) and qs and isinstance(qs[0], dict):
+                                detail = qs[0].get("question") or ""
                         steps.append({"tool": name, "detail": str(detail)[:140]})
                     elif c.get("type") == "text" and c.get("text", "").strip():
                         last_text = c["text"].strip()[:240]
     recent_tools = [t for t in recent_tools if t][-14:]
     counts: dict[str, int] = {}
     for t in recent_tools[-6:]:
-        p = _TOOL_PHASE.get(t)
+        p = _tool_phase(t)
         if p:
             counts[p] = counts.get(p, 0) + 1
     phase = max(counts, key=counts.get) if counts else "Thinking"
@@ -994,41 +1248,58 @@ def _session_activity(path: Path) -> dict:
         "phase": phase,
         "model": model,
         "tokensIn": tin,
-        "tokensOut": tout,
+        "tokensOut": sum(out_by_id.values()),
+        "asking": bool(open_questions),
     }
+
+
+_NO_ACTIVITY: dict = {
+    "currentTask": "", "lastText": "", "lastTool": "", "recentTools": [], "steps": [],
+    "subagent": None, "phase": "Thinking", "model": "", "tokensIn": 0, "tokensOut": 0,
+    "asking": False,
+}
 
 
 @app.get("/api/activity")
 def get_activity():
     now = datetime.now().timestamp()
-    running = _running_claude()
-    by_dir = {p["encoded"]: p for p in running if p["encoded"]}
-    newest: dict[str, tuple[float, Path]] = {}
-    if PROJECTS_DIR.exists():
-        for jf in PROJECTS_DIR.glob("*/*.jsonl"):
-            d = jf.parent.name
-            if d not in by_dir:
-                continue
-            try:
-                mt = jf.stat().st_mtime
-            except Exception:
-                continue
-            if d not in newest or mt > newest[d][0]:
-                newest[d] = (mt, jf)
+    entries, source = _live_sessions()
     workers = []
-    for d, (mt, jf) in newest.items():
-        proc = by_dir[d]
-        act = _session_activity(jf)
-        age = int(now - mt)
-        status = "working" if age < 45 else ("idle" if age < 900 else "stale")
-        phase = "Idle" if status != "working" else act["phase"]
+    finished = []
+    for e in entries:
+        jf = _transcript_for(e, entries)
+        name = (_cached_by_stat(jf, _session_name) if jf else "") or e["name"]
+        if not e["live"]:
+            finished.append({
+                "key": e["key"], "bgId": e["bgId"], "name": name, "state": e["state"],
+                "cwd": e["cwd"], "startedSec": e["uptimeSec"],
+                "firstTask": _session_title(jf) if jf else "",
+            })
+            continue
+        act = _cached_by_stat(jf, _session_activity) if jf else _NO_ACTIVITY
+        age = int(now - _mtime(jf)) if jf else None
+        status = e["status"]
+        if not status:  # ps fallback: infer it from the transcript
+            if act["asking"]:
+                status = "waiting"
+            elif age is None:
+                status = "stale"
+            else:
+                status = "working" if age < 45 else ("idle" if age < 900 else "stale")
+        phase = {"working": act["phase"], "waiting": "Waiting for you"}.get(status, "Idle")
         workers.append({
-            "pid": proc["pid"],
-            "cwd": proc["cwd"],
-            "project": _decode_cwd(d),
-            "uptimeSec": proc["uptimeSec"],
-            "sessionId": jf.stem,
-            "firstTask": _session_title(jf),
+            "key": e["key"],
+            "pid": e["pid"],
+            "kind": e["kind"],
+            "bgId": e["bgId"],
+            "state": e["state"],
+            "waitingFor": e["waitingFor"],
+            "name": name,
+            "cwd": e["cwd"],
+            "project": e["cwd"],
+            "uptimeSec": e["uptimeSec"],
+            "sessionId": e["sessionId"] or (jf.stem if jf else ""),
+            "firstTask": _session_title(jf) if jf else "",
             "ageSec": age,
             "status": status,
             "phase": phase,
@@ -1042,8 +1313,8 @@ def get_activity():
             "tokensIn": act["tokensIn"],
             "tokensOut": act["tokensOut"],
         })
-    workers.sort(key=lambda w: w["ageSec"])
-    return {"workers": workers, "count": len(workers),
+    workers.sort(key=lambda w: (w["ageSec"] is None, w["ageSec"] or 0))
+    return {"workers": workers, "count": len(workers), "finished": finished, "source": source,
             "now": datetime.now().isoformat(timespec="seconds")}
 
 
@@ -1103,16 +1374,61 @@ def session_agents(session: str = ""):
             "hold": sum(1 for a in out if a["status"] == "hold")}
 
 
+def _background_entry(raw_id: object) -> dict:
+    """The current `claude agents` entry for a background session id."""
+    if not isinstance(raw_id, str) or not _BG_ID_RE.match(raw_id):
+        raise HTTPException(400, "bad background session id")
+    entries, source = _live_sessions(fresh=True)
+    if source != "agents":
+        raise HTTPException(503, "`claude agents` is unavailable, so background sessions cannot be managed")
+    for e in entries:
+        if e["kind"] == "background" and e["bgId"] == raw_id:
+            return e
+    raise HTTPException(404, "no background session with that id")
+
+
+def _run_claude_session_cmd(cmd: str, bg_id: str) -> dict:
+    global _live_cache
+    try:
+        r = subprocess.run(
+            ["claude", cmd, bg_id], cwd=str(HOME), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise HTTPException(500, f"could not run claude {cmd}: {e}")
+    finally:
+        _live_cache = None
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip()[-500:]
+        raise HTTPException(500, msg or f"claude {cmd} exited with code {r.returncode}")
+    return {"ok": True, "id": bg_id}
+
+
+@app.post("/api/sessions/respawn")
+def respawn_session(payload: dict = Body(...)):
+    e = _background_entry(payload.get("id"))
+    if e["live"] or e["state"] not in ("failed", "stopped"):
+        raise HTTPException(409, "only a failed or stopped background session can be restarted")
+    return _run_claude_session_cmd("respawn", e["bgId"])
+
+
 @app.post("/api/sessions/stop")
 def stop_session(payload: dict = Body(...)):
+    # The supervisor can restart a background session whose process is killed,
+    # and some have no process, so those go through `claude stop`.
+    if payload.get("id") is not None:
+        return _run_claude_session_cmd("stop", _background_entry(payload["id"])["bgId"])
     try:
         pid = int(payload.get("pid"))
     except Exception:
         raise HTTPException(400, "pid must be an integer")
     # Safety: only ever signal a PID that is a live Claude session right now.
-    valid = {p["pid"] for p in _running_claude()}
-    if pid not in valid:
+    entries, _ = _live_sessions(fresh=True)
+    entry = next((e for e in entries if e["pid"] == pid), None)
+    if entry is None:
         raise HTTPException(404, "no live Claude session with that pid (it may have already exited)")
+    if entry["kind"] == "background":
+        raise HTTPException(400, "this is a background session: stop it by id")
     import signal
     try:
         os.kill(pid, signal.SIGTERM)

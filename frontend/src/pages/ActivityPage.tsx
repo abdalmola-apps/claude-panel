@@ -1,9 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
+import { useT } from "../lib/i18n";
 import { tildePath } from "../lib/util";
-import { Card, Modal } from "../components/ui";
-import type { SessionAgent, Worker } from "../lib/types";
+import { Card, Modal, useConfirm } from "../components/ui";
+import type { FinishedSession, SessionAgent, Worker } from "../lib/types";
 import type { GridSeat } from "../components/OfficeView";
 
 const OfficeView = lazy(() => import("../components/OfficeView").then((m) => ({ default: m.OfficeView })));
@@ -29,20 +30,36 @@ function initials(t: string) {
   return ((parts[0]?.[0] || "") + (parts[1]?.[0] || parts[0]?.[1] || "")).toUpperCase() || "A";
 }
 
-const PHASE: Record<string, { color: string; ico: string }> = {
+const PHASE: Record<string, { color: string; ico: string; ar?: string }> = {
   "Implementing": { color: "var(--accent)", ico: "✎" },
   "Running / testing": { color: "#d9a334", ico: "▶" },
   "Exploring": { color: "#3fa796", ico: "⌕" },
   "Researching": { color: "#7c9e5e", ico: "◎" },
   "Delegating": { color: "#a07cc5", ico: "⇅" },
+  "Planning": { color: "#4aa3df", ico: "☰", ar: "يخطّط" },
+  "Using MCP": { color: "#2bb3a3", ico: "⧉", ar: "يستخدم MCP" },
+  "Waiting for you": { color: "var(--ask)", ico: "?", ar: "بانتظارك" },
   "Thinking": { color: "var(--muted)", ico: "…" },
   "Idle": { color: "var(--muted)", ico: "⏸" },
 };
 
 const STATUS: Record<string, { color: string; label: string }> = {
   working: { color: "#30c070", label: "working" },
+  waiting: { color: "var(--ask)", label: "needs input" },
   idle: { color: "#d9a334", label: "idle" },
   stale: { color: "var(--muted)", label: "stale" },
+};
+
+// values documented for `claude agents --json`
+const WAITING_AR: Record<string, string> = {
+  "permission prompt": "طلب إذن",
+  "input needed": "إدخال مطلوب",
+  "sandbox request": "طلب من بيئة العزل",
+  "worker request": "طلب من عامل",
+  "dialog open": "مربّع حوار مفتوح",
+};
+const STATE_AR: Record<string, string> = {
+  working: "تعمل", blocked: "متوقفة بانتظارك", done: "اكتملت", failed: "فشلت", stopped: "أُوقفت",
 };
 
 function dur(s: number) {
@@ -66,7 +83,10 @@ const NOOP = () => {};
 
 export function ActivityPage() {
   const { toast, meta, pollMs, dataSaver } = useStore();
+  const t = useT();
+  const { confirm, node: confirmNode } = useConfirm();
   const [workers, setWorkers] = useState<Worker[]>([]);
+  const [finished, setFinished] = useState<FinishedSession[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [stopping, setStopping] = useState<Worker | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -76,7 +96,7 @@ export function ActivityPage() {
   const [connLost, setConnLost] = useState(false);
 
   const refresh = useCallback(async () => {
-    try { const r = await api.activity(); setWorkers(r.workers); setConnLost(false); }
+    try { const r = await api.activity(); setWorkers(r.workers); setFinished(r.finished); setConnLost(false); }
     catch { setConnLost(true); /* keep last snapshot */ }
     finally { setLoaded(true); }
   }, []);
@@ -90,33 +110,58 @@ export function ActivityPage() {
   // if the session we're viewing drops out of the roster, collapse back to the
   // list — otherwise its per-session poll keeps firing on a dead session
   useEffect(() => {
-    if (detailId && loaded && !workers.some((w) => w.sessionId === detailId)) setDetailId(null);
+    if (detailId && loaded && !workers.some((w) => w.key === detailId)) setDetailId(null);
   }, [workers, detailId, loaded]);
+
+  const detail = detailId ? workers.find((w) => w.key === detailId) : null;
+  const detailSession = detail?.sessionId;
 
   // load the session's agent roster while the detail modal is open
   useEffect(() => {
-    if (!detailId) { setAgents(null); return; }
+    setAgents(null);
+    if (!detailId) return;
+    if (!detailSession) { setAgents([]); return; }
     let alive = true;
-    const load = () => api.sessionAgents(detailId).then((r) => { if (alive) setAgents(r.agents); }).catch(() => {});
+    const load = () => api.sessionAgents(detailSession).then((r) => { if (alive) setAgents(r.agents); }).catch(() => {});
     load();
     const id = setInterval(load, pollMs(4000));
     return () => { alive = false; clearInterval(id); };
-  }, [detailId, pollMs]);
+  }, [detailId, detailSession, pollMs]);
 
   const head = workers.find((w) => w.status === "working");
-  const detail = detailId ? workers.find((w) => w.sessionId === detailId) : null;
+  const phaseLabel = (p: string) => t(p, PHASE[p]?.ar);
+  const stateLabel = (s: string) => t(s, STATE_AR[s]);
+  const lastSeen = (w: Worker) => (w.ageSec === null ? "" : `· ${dur(w.ageSec)} ago`);
 
   const doStop = async () => {
     if (!stopping) return;
     setBusy(true);
     try {
-      const r = await api.stopSession(stopping.pid);
-      toast(`Stop sent to ${base(stopping.project)} (pid ${stopping.pid})${r.note ? " — " + r.note : ""}`, "ok");
+      if (stopping.kind === "background") {
+        await api.stopSession({ id: stopping.bgId });
+        toast(t(`Stopped background session ${stopping.bgId}`, `أُوقفت جلسة الخلفية ${stopping.bgId}`), "ok");
+      } else if (stopping.pid !== null) {
+        const r = await api.stopSession({ pid: stopping.pid });
+        toast(`Stop sent to ${base(stopping.project)} (pid ${stopping.pid})${r.note ? " — " + r.note : ""}`, "ok");
+      }
       setStopping(null);
       setTimeout(refresh, 900);
     } catch (e: any) {
       toast("Stop failed: " + (e.message || e), "err");
     } finally { setBusy(false); }
+  };
+
+  const restart = async (f: FinishedSession) => {
+    if (!(await confirm(t(
+      `Restart background session “${f.name || f.bgId}”? It resumes its saved conversation and can continue working.`,
+      `إعادة تشغيل جلسة الخلفية “${f.name || f.bgId}”؟ ستستأنف محادثتها المحفوظة وقد تواصل العمل.`)))) return;
+    try {
+      await api.respawnSession(f.bgId);
+      toast(t(`Restarted ${f.bgId}`, `أُعيد تشغيل ${f.bgId}`), "ok");
+      setTimeout(refresh, 900);
+    } catch (e) {
+      toast(t("Restart failed: ", "فشلت إعادة التشغيل: ") + (e instanceof Error ? e.message : String(e)), "err");
+    }
   };
 
   const seats: GridSeat[] = useMemo(() => (agents || []).map((a) => {
@@ -152,7 +197,7 @@ export function ActivityPage() {
         >
           <span style={{ color: "#30c070", fontWeight: 700 }}>▶ Working now</span>
           <span style={{ color: "var(--muted)" }}>·</span>
-          <span style={{ color: PHASE[head.phase]?.color }}>{head.phase}</span>
+          <span style={{ color: PHASE[head.phase]?.color }}>{phaseLabel(head.phase)}</span>
           <span style={{ color: "var(--muted)" }}>in</span>
           <code className="mono">{base(head.project)}</code>
           <span style={{ color: "var(--muted)", flexBasis: "100%", height: 0 }} />
@@ -174,11 +219,11 @@ export function ActivityPage() {
           const sm = STATUS[w.status] ?? STATUS.stale;
           return (
             <div
-              key={w.sessionId}
+              key={w.key}
               role="button"
               tabIndex={0}
-              onClick={() => setDetailId(w.sessionId)}
-              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailId(w.sessionId); } }}
+              onClick={() => setDetailId(w.key)}
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailId(w.key); } }}
               title="Open session details"
               aria-label={`Session details for ${base(w.project)}`}
               style={{
@@ -191,9 +236,20 @@ export function ActivityPage() {
                 <span style={{ width: 9, height: 9, borderRadius: "50%", background: sm.color, flexShrink: 0, boxShadow: w.status === "working" ? `0 0 0 3px ${sm.color}22` : "none" }} />
                 <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={w.project}>{base(w.project)}</span>
                 <span style={{ marginInlineStart: "auto", display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: pm.color, fontWeight: 600 }}>
-                  <span>{pm.ico}</span>{w.phase}
+                  <span aria-hidden>{pm.ico}</span>{phaseLabel(w.phase)}
                 </span>
               </div>
+
+              {(w.name || w.kind === "background") && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, minWidth: 0 }}>
+                  {w.kind === "background" && <span className="badge neutral" style={{ flexShrink: 0 }}>{t("background", "في الخلفية")}{w.state ? ` · ${stateLabel(w.state)}` : ""}</span>}
+                  {w.name && <span style={{ color: "var(--text-2)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={w.name}>{w.name}</span>}
+                </div>
+              )}
+
+              {w.waitingFor && (
+                <div style={{ fontSize: 12, color: "var(--ask)" }}>{t("Waiting for: ", "بانتظار: ")}{t(w.waitingFor, WAITING_AR[w.waitingFor])}</div>
+              )}
 
               <div style={{ fontSize: 13, lineHeight: 1.45, maxHeight: 58, overflow: "hidden" }} title={w.currentTask}>
                 <span style={{ color: "var(--muted)", fontSize: 11 }}>TASK</span><br />
@@ -225,10 +281,10 @@ export function ActivityPage() {
 
               <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 11, color: "var(--muted)", flexWrap: "wrap", marginTop: "auto", paddingTop: 4 }}>
                 {w.model && <span title="model">◆ {w.model.replace(/^claude-/, "")}</span>}
-                <span title="context size · output produced">{tok(w.tokensIn)} ctx · {tok(w.tokensOut)} out</span>
+                <span title={t("context size · recent output (only the end of the transcript is read)", "حجم السياق · الإخراج الأخير (تُقرأ نهاية السجل فقط)")}>{tok(w.tokensIn)} {t("ctx", "سياق")} · {tok(w.tokensOut)} {t("recent output", "إخراج أخير")}</span>
                 <span title="uptime">◷ {dur(w.uptimeSec)}</span>
-                <span title="last activity">· {dur(w.ageSec)} ago</span>
-                <span title="pid" className="mono">#{w.pid}</span>
+                {w.ageSec !== null && <span title="last activity">{lastSeen(w)}</span>}
+                {w.pid !== null && <span title="pid" className="mono">#{w.pid}</span>}
                 <button
                   className="btn ghost sm"
                   style={{ marginInlineStart: "auto", color: "var(--deny, #e05555)" }}
@@ -239,6 +295,25 @@ export function ActivityPage() {
           );
         })}
       </div>
+
+      {finished.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <Card title={t("Finished background sessions", "جلسات الخلفية المنتهية")} sub={t("not running; the conversation is kept", "لا تعمل الآن؛ المحادثة محفوظة")}>
+            {finished.map((f) => (
+              <div className="plug" key={f.key}>
+                <div className="meta">
+                  <div className="nm">{f.name || f.firstTask || f.bgId}</div>
+                  <div className="src mono"><bdi dir="ltr">{tildePath(f.cwd, meta?.paths?.home)} · claude attach {f.bgId}</bdi></div>
+                </div>
+                <span className={`badge ${f.state === "failed" ? "deny" : f.state === "done" ? "allow" : "neutral"}`}>{stateLabel(f.state)}</span>
+                {(f.state === "failed" || f.state === "stopped") && (
+                  <button className="btn ghost sm" aria-label={`${t("Restart", "إعادة التشغيل")}: ${f.name || f.bgId}`} onClick={() => restart(f)}>{t("Restart", "إعادة التشغيل")}</button>
+                )}
+              </div>
+            ))}
+          </Card>
+        </div>
+      )}
       </>)}
 
       {detail && (
@@ -246,9 +321,9 @@ export function ActivityPage() {
           <div className="page-head" style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <button className="btn ghost sm" onClick={() => setDetailId(null)}>← Back</button>
             <h1 style={{ margin: 0 }}>{base(detail.project)}</h1>
-            <span style={{ color: (PHASE[detail.phase] ?? PHASE.Thinking).color, fontWeight: 700, fontSize: 13 }}>{(PHASE[detail.phase] ?? PHASE.Thinking).ico} {detail.phase}</span>
+            <span style={{ color: (PHASE[detail.phase] ?? PHASE.Thinking).color, fontWeight: 700, fontSize: 13 }}>{(PHASE[detail.phase] ?? PHASE.Thinking).ico} {phaseLabel(detail.phase)}{detail.waitingFor ? ` · ${t(detail.waitingFor, WAITING_AR[detail.waitingFor])}` : ""}</span>
             {detail.model && <span style={{ color: "var(--muted)", fontSize: 12 }}>◆ {detail.model.replace(/^claude-/, "")}</span>}
-            <span style={{ color: "var(--muted)", fontSize: 12 }}>◷ {dur(detail.uptimeSec)} · {dur(detail.ageSec)} ago · <span className="mono">#{detail.pid}</span></span>
+            <span style={{ color: "var(--muted)", fontSize: 12 }}>◷ {dur(detail.uptimeSec)} {lastSeen(detail)}{detail.pid !== null && <> · <span className="mono">#{detail.pid}</span></>}</span>
             <button className="btn danger sm" style={{ marginInlineStart: "auto" }} onClick={() => setStopping(detail)}>Stop session</button>
           </div>
 
@@ -300,7 +375,7 @@ export function ActivityPage() {
             </div>
             <div style={{ marginTop: 12, fontSize: 11.5, color: "var(--muted)", display: "flex", gap: 14, flexWrap: "wrap" }}>
               <span>context {tok(detail.tokensIn)}</span>
-              <span>output {tok(detail.tokensOut)}</span>
+              <span>{t("recent output", "إخراج أخير")} {tok(detail.tokensOut)}</span>
               <span className="mono" title={detail.cwd}>{tildePath(detail.cwd, meta?.paths?.home)}</span>
             </div>
           </Card>
@@ -316,17 +391,26 @@ export function ActivityPage() {
             <>
               <button className="btn ghost" onClick={() => setStopping(null)} disabled={busy}>Cancel</button>
               <button className="btn primary" style={{ background: "var(--deny, #e05555)", borderColor: "var(--deny, #e05555)" }} onClick={doStop} disabled={busy}>
-                {busy ? "Stopping…" : "Stop (SIGTERM)"}
+                {busy ? "Stopping…" : stopping.kind === "background" ? t("Stop", "إيقاف") : "Stop (SIGTERM)"}
               </button>
             </>
           }
         >
           <div style={{ fontSize: 13, lineHeight: 1.6 }}>
+            {stopping.kind === "background" ? (<>
+              {t("Stops background session ", "يوقف جلسة الخلفية ")}<b className="mono">{stopping.bgId}</b>{t(" in ", " في ")}
+              <code className="mono" dir="ltr">{tildePath(stopping.project, meta?.paths?.home)}</code>.
+              <div className="warn" style={{ marginTop: 10 }}>
+                <span className="i">⚠</span>
+                <div>{t("Work in progress is interrupted. The conversation is kept: resume it with ", "يُقاطَع العمل الجاري. تبقى المحادثة محفوظة: استأنفها بالأمر ")}<code className="mono" dir="ltr" style={{ whiteSpace: "nowrap" }}>claude attach {stopping.bgId}</code></div>
+              </div>
+            </>) : (<>
             Sends <code className="mono">SIGTERM</code> to <b>pid {stopping.pid}</b> — the Claude session in{" "}
             <code className="mono">{tildePath(stopping.project, meta?.paths?.home)}</code>.
             <div className="warn" style={{ marginTop: 10 }}>
               <span className="i">⚠</span> This ends the session. Anything it was mid-way through (unsaved work, a running build) is interrupted. It cannot be undone from here.
             </div>
+            </>)}
             {stopping.currentTask && (
               <div style={{ marginTop: 10, color: "var(--muted)" }}>
                 It&rsquo;s currently on: <span style={{ color: "var(--text)" }}>{stopping.currentTask}</span>
@@ -335,6 +419,7 @@ export function ActivityPage() {
           </div>
         </Modal>
       )}
+      {confirmNode}
     </div>
   );
 }
