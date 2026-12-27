@@ -20,7 +20,7 @@ export function Segmented<T extends string>({
   value, options, onChange, label,
 }: {
   value: T;
-  options: { value: T; label?: string }[];
+  options: { value: T; label?: string; disabled?: boolean }[];
   onChange: (v: T) => void;
   label?: string;
 }) {
@@ -33,6 +33,7 @@ export function Segmented<T extends string>({
           role="radio"
           aria-checked={value === o.value}
           className={value === o.value ? "on" : ""}
+          disabled={o.disabled}
           onClick={() => onChange(o.value)}
         >
           {o.label ?? o.value}
@@ -51,9 +52,12 @@ export function Select({
   allowEmpty?: string;
   label?: string;
 }) {
+  const t = useT();
   return (
     <select className="input-sm" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
       {allowEmpty !== undefined && <option value="">{allowEmpty}</option>}
+      {/* a value we don't list must still show, never look unset */}
+      {value && !options.includes(value) && <option value={value}>{value} {t("(custom)", "(مخصّص)")}</option>}
       {options.map((o) => (
         <option key={o} value={o}>{o}</option>
       ))}
@@ -112,6 +116,8 @@ export function Chips({
   const t = useT();
   const [adding, setAdding] = useState(false);
   const [text, setText] = useState("");
+  const [custom, setCustom] = useState(false);
+  const close = () => { setText(""); setCustom(false); setAdding(false); };
   const avail = (suggestions ?? []).filter((s) => !values.includes(s));
   return (
     <div className="chips">
@@ -126,12 +132,15 @@ export function Chips({
       )}
       {onAdd && adding && (
         <span style={{ display: "inline-flex", gap: 4 }}>
-          {avail.length > 0 ? (
+          {avail.length > 0 && !custom ? (
             <select
               autoFocus
               className="input-sm"
               value=""
-              onChange={(e) => { if (e.target.value) { onAdd(e.target.value); setAdding(false); } }}
+              onChange={(e) => {
+                if (e.target.value === "__custom__") setCustom(true);
+                else if (e.target.value) { onAdd(e.target.value); close(); }
+              }}
               style={{ width: 160 }}
             >
               <option value="">{t("choose…", "اختر…")}</option>
@@ -147,10 +156,10 @@ export function Chips({
               placeholder={t("value + Enter", "القيمة + Enter")}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && text.trim()) { onAdd(text.trim()); setText(""); setAdding(false); }
-                if (e.key === "Escape") setAdding(false);
+                if (e.key === "Enter" && text.trim()) { onAdd(text.trim()); close(); }
+                if (e.key === "Escape") { e.stopPropagation(); close(); }
               }}
-              onBlur={() => setAdding(false)}
+              onBlur={close}
             />
           )}
         </span>

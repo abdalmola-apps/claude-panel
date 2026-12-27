@@ -29,7 +29,7 @@ export interface Settings {
   inputNeededNotifEnabled?: boolean;
   askUserQuestionTimeout?: string | number;
   fallbackModel?: string[];
-  modelSettings?: Record<string, { effortLevel?: string; model?: string }>;
+  modelSettings?: Record<string, { effortLevel?: string; maxEffortLevel?: string; autoCompactWindow?: number | "auto" }>;
 }
 
 export interface Agent {
@@ -197,9 +197,13 @@ export interface SandboxStats {
 export interface Meta {
   claudeVersion: string;
   models: string[];
+  sessionModels: string[];
+  currentModels: string[];
   efforts: string[];
+  settingsEfforts: string[];
   modes: string[];
   toolNames: string[];
   hookEvents: string[];
+  hookMatchers: Record<string, string[] | null>;
   paths: Record<string, string>;
 }

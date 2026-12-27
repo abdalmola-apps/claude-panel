@@ -39,6 +39,58 @@ BACKUP_DIR = CLAUDE_DIR / ".claude-control-backups"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
+# Hook events (Claude Code 2.1.358) -> documented matcher values. None = the event
+# takes no matcher (one is silently ignored); () = free-form (tool, agent, MCP
+# server, model or file names).
+_HOOK_EVENT_MATCHERS: dict[str, tuple[str, ...] | None] = {
+    "SessionStart": ("startup", "resume", "clear", "compact", "fork"),
+    "Setup": ("init", "maintenance"),
+    "UserPromptSubmit": None,
+    "UserPromptExpansion": (),
+    "PreSkillShellCommand": ("Bash", "PowerShell"),
+    "PreToolUse": (),
+    "PermissionRequest": (),
+    "PermissionDenied": (),
+    "PostToolUse": (),
+    "PostToolUseFailure": (),
+    "PostToolBatch": None,
+    "Notification": (
+        "permission_prompt", "idle_prompt", "auth_success", "auth_storage_failure",
+        "elicitation_dialog", "elicitation_url_dialog", "elicitation_complete",
+        "elicitation_response", "agent_needs_input", "agent_completed",
+        "quota_auto_resume_fired", "quota_auto_resume_stale",
+        "quota_auto_resume_disabled", "plugin_notification",
+    ),
+    "MessageDisplay": None,
+    "SubagentStart": (),
+    "SubagentStop": (),
+    "TaskCreated": None,
+    "TaskCompleted": None,
+    "Stop": None,
+    "StopFailure": (
+        "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold",
+        "billing_error", "invalid_request", "model_not_found", "server_error",
+        "max_output_tokens", "cloud_credential_error", "unknown",
+    ),
+    "Interrupt": ("user", "session", "system"),
+    "TeammateIdle": None,
+    "InstructionsLoaded": ("session_start", "nested_traversal", "path_glob_match", "include", "compact"),
+    "ConfigChange": ("user_settings", "project_settings", "local_settings", "policy_settings", "skills"),
+    "CwdChanged": None,
+    "DirectoryAdded": ("slash_command", "register_repo_root"),
+    "FileChanged": (),
+    "WorktreeCreate": None,
+    "WorktreeRemove": None,
+    "PreCompact": ("manual", "auto"),
+    "PostCompact": ("manual", "auto"),
+    "PreModelSwitch": (),
+    "PostModelSwitch": (),
+    "Elicitation": (),
+    "ElicitationResult": (),
+    "SessionEnd": ("clear", "resume", "logout", "prompt_input_exit", "other"),
+}
+_HOOK_EVENTS = tuple(_HOOK_EVENT_MATCHERS)
+
 app = FastAPI(title="Claude Control", version="1.0.0")
 
 # --- loopback-only access control ----------------------------------------- #
@@ -299,20 +351,25 @@ def meta():
         "claudeVersion": ver,
         "models": [
             "fable", "opus", "sonnet", "haiku",
-            "claude-fable-5-2", "claude-opus-5-5",
-            "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5",
+            "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5",
         ],
+        # aliases that only make sense for the main session, not for agents
+        "sessionModels": ["opusplan", "best"],
+        # current models that take a per-model effort under modelSettings
+        "currentModels": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"],
         "efforts": ["low", "medium", "high", "xhigh", "max"],
-        "modes": ["default", "plan", "acceptEdits", "bypassPermissions", "dontAsk"],
+        # "max" is valid for agents and env vars but not for settings.json
+        "settingsEfforts": ["low", "medium", "high", "xhigh"],
+        "modes": ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"],
         "toolNames": [
             "Read", "Edit", "Write", "Grep", "Glob", "Bash", "WebSearch",
-            "WebFetch", "ToolSearch", "Agent", "SendMessage", "NotebookEdit", "*",
+            "WebFetch", "ToolSearch", "Agent", "SendMessage", "NotebookEdit",
+            "Skill", "LSP", "Monitor", "TaskStop", "Artifact", "PowerShell",
+            "EnterWorktree", "ExitWorktree",
         ],
-        "hookEvents": [
-            "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
-            "Notification", "Stop", "PreCompact", "PostCompact",
-            "UserPromptSubmit", "SessionStart",
-        ],
+        "hookEvents": list(_HOOK_EVENTS),
+        "hookMatchers": _HOOK_EVENT_MATCHERS,
         "paths": {
             "settings": str(SETTINGS),
             "agents": str(AGENTS_DIR),
@@ -1422,12 +1479,6 @@ def marketplace_remove(payload: dict = Body(...)):
 # --------------------------------------------------------------------------- #
 # hooks — AI example generator
 # --------------------------------------------------------------------------- #
-_HOOK_EVENTS = (
-    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
-    "PreCompact", "PostCompact", "Stop", "Notification",
-    "SessionStart", "UserPromptSubmit",
-)
-
 _HOOK_PROMPT = (
     "You generate ONE Claude Code hooks configuration fragment and nothing else.\n"
     "Output ONLY a compact JSON object — no prose, no explanation, no markdown fences.\n"
