@@ -4,16 +4,20 @@ import { useT } from "../lib/i18n";
 export interface NavDef { id: string; label: string; ico: string; count?: number; }
 
 export function Sidebar({
-  nav, active, onNav,
+  nav, active, onNav, open = false, onClose,
 }: {
   nav: NavDef[];
   active: string;
   onNav: (id: string) => void;
+  open?: boolean;
+  onClose?: () => void;
 }) {
   const { meta } = useStore();
   const t = useT();
   return (
-    <aside className="sidebar">
+    <>
+      {open && <div className="sidebar-backdrop" onClick={onClose} />}
+      <nav className={"sidebar" + (open ? " open" : "")} aria-label={t("Sections", "الأقسام")}>
       <div className="brand">
         <span className="logo">C</span>
         <div>
@@ -22,15 +26,17 @@ export function Sidebar({
         </div>
       </div>
       {nav.map((n) => (
-        <div
+        <button
+          type="button"
           key={n.id}
           className={"nav-item" + (active === n.id ? " active" : "")}
-          onClick={() => onNav(n.id)}
+          aria-current={active === n.id ? "page" : undefined}
+          onClick={() => { onNav(n.id); onClose?.(); }}
         >
           <span className="ico">{n.ico}</span>
           <span>{n.label}</span>
           {n.count !== undefined && <span className="count">{n.count}</span>}
-        </div>
+        </button>
       ))}
       <div className="nav-sep" />
       <div style={{ padding: "4px 10px", color: "var(--muted)", fontSize: 11, lineHeight: 1.6 }}>
@@ -49,6 +55,7 @@ export function Sidebar({
           Abdalmola ↗
         </a>
       </div>
-    </aside>
+      </nav>
+    </>
   );
 }

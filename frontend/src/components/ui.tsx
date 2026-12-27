@@ -3,12 +3,13 @@ import { useT } from "../lib/i18n";
 
 const CONFIRM_SECONDS = 30;
 
-export function Toggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
   return (
     <button
       className="toggle"
       role="switch"
       aria-checked={on}
+      aria-label={label}
       onClick={() => onChange(!on)}
       type="button"
     />
@@ -16,14 +17,15 @@ export function Toggle({ on, onChange }: { on: boolean; onChange: (v: boolean) =
 }
 
 export function Segmented<T extends string>({
-  value, options, onChange,
+  value, options, onChange, label,
 }: {
   value: T;
   options: { value: T; label?: string }[];
   onChange: (v: T) => void;
+  label?: string;
 }) {
   return (
-    <div className="seg" role="radiogroup">
+    <div className="seg" role="radiogroup" aria-label={label}>
       {options.map((o) => (
         <button
           key={o.value}
@@ -41,15 +43,16 @@ export function Segmented<T extends string>({
 }
 
 export function Select({
-  value, options, onChange, allowEmpty,
+  value, options, onChange, allowEmpty, label,
 }: {
   value: string;
   options: string[];
   onChange: (v: string) => void;
   allowEmpty?: string;
+  label?: string;
 }) {
   return (
-    <select className="input-sm" value={value} onChange={(e) => onChange(e.target.value)}>
+    <select className="input-sm" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
       {allowEmpty !== undefined && <option value="">{allowEmpty}</option>}
       {options.map((o) => (
         <option key={o} value={o}>{o}</option>
@@ -119,7 +122,7 @@ export function Chips({
         </span>
       ))}
       {onAdd && !adding && (
-        <span className="chip add" onClick={() => setAdding(true)}>+ {t("add", "إضافة")}</span>
+        <button type="button" className="chip add" onClick={() => setAdding(true)}>+ {t("add", "إضافة")}</button>
       )}
       {onAdd && adding && (
         <span style={{ display: "inline-flex", gap: 4 }}>
@@ -165,15 +168,39 @@ export function Modal({
   footer?: React.ReactNode;
   width?: number;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const opener = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      ref.current
+        ? Array.from(
+            ref.current.querySelectorAll<HTMLElement>(
+              'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+            )
+          )
+        : [];
+    // respect an inner autoFocus; otherwise land focus on the first control
+    if (ref.current && !ref.current.contains(document.activeElement)) focusables()[0]?.focus();
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { onClose(); return; }
+      if (e.key !== "Tab") return;
+      const f = focusables();
+      if (!f.length) return;
+      const i = f.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+    };
     window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    return () => { window.removeEventListener("keydown", h); opener?.focus?.(); };
   }, [onClose]);
   return (
     <div className="cmdk-overlay" onMouseDown={onClose}>
       <div
         className="cmdk"
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         style={{ width, marginTop: "4vh" }}
         onMouseDown={(e) => e.stopPropagation()}
       >

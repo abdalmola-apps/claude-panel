@@ -97,7 +97,7 @@ export const api = {
     ),
   generateAgent: (role: string, hint?: string) =>
     fetch("/api/agents/generate", { method: "POST", headers: H, body: JSON.stringify({ role, hint }) }).then(
-      (r) => j<{ ok: boolean; reason?: string; message?: string; agent: { name: string; description: string; tools: string[]; model: string; effort: string; body: string } | null; raw?: string }>(r)
+      (r) => j<{ ok: boolean; reason?: string; message?: string; agent: { name: string; description: string; tools: string[]; model: string; effort: string; maxTurns?: string; body: string } | null; raw?: string }>(r)
     ),
 
   sandboxStatus: () => fetch("/api/sandbox/status").then((r) => j<SandboxStatus>(r)),

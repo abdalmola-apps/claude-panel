@@ -37,6 +37,27 @@ interface Ctx {
   toggleLang: () => void;
   autoApply: boolean;
   toggleAutoApply: () => void;
+  // Low-network / metered handling.
+  dataSaver: boolean;                               // effective state (pref + detection)
+  dataSaverPref: "auto" | "on" | "off";
+  setDataSaverPref: (p: "auto" | "on" | "off") => void;
+  online: boolean;
+  effectiveType: string;                            // "4g" | "3g" | "2g" | "slow-2g" | ""
+  pollMs: (baseMs: number) => number;               // stretched when data saver is on
+}
+
+function readNet() {
+  const c: any =
+    (typeof navigator !== "undefined" &&
+      ((navigator as any).connection ||
+        (navigator as any).mozConnection ||
+        (navigator as any).webkitConnection)) || {};
+  const et: string = c.effectiveType || "";
+  return {
+    online: typeof navigator === "undefined" ? true : navigator.onLine !== false,
+    slow: !!c.saveData || et === "slow-2g" || et === "2g",
+    et,
+  };
 }
 
 const StoreCtx = createContext<Ctx>(null as any);
@@ -58,23 +79,55 @@ export function Store({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<"dark" | "light">(
     () => (localStorage.getItem("cc.theme") as any) || "dark"
   );
-  const lang: Lang = "en"; // English-only; the Arabic language switch was removed
+  const [lang, setLangState] = useState<Lang>(
+    () => ((localStorage.getItem("cc.lang") as Lang) === "ar" ? "ar" : "en")
+  );
   const [autoApply, setAutoApply] = useState<boolean>(
     () => (localStorage.getItem("cc.autoApply") ?? "1") === "1"
   );
   const autoTimer = useRef<number | null>(null);
+
+  const [dataSaverPref, setDataSaverPref] = useState<"auto" | "on" | "off">(
+    () => (localStorage.getItem("cc.dataSaver") as any) || "auto"
+  );
+  const [net, setNet] = useState(readNet);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     try { localStorage.setItem("cc.theme", theme); } catch { /**/ }
   }, [theme]);
   useEffect(() => {
-    document.documentElement.setAttribute("dir", "ltr");
-    document.documentElement.setAttribute("lang", "en");
-  }, []);
+    document.documentElement.setAttribute("dir", lang === "ar" ? "rtl" : "ltr");
+    document.documentElement.setAttribute("lang", lang);
+    try { localStorage.setItem("cc.lang", lang); } catch { /**/ }
+  }, [lang]);
   useEffect(() => {
     try { localStorage.setItem("cc.autoApply", autoApply ? "1" : "0"); } catch { /**/ }
   }, [autoApply]);
+  useEffect(() => {
+    try { localStorage.setItem("cc.dataSaver", dataSaverPref); } catch { /**/ }
+  }, [dataSaverPref]);
+  // React to the browser's connection + online/offline changes.
+  useEffect(() => {
+    const update = () => setNet(readNet());
+    const c: any = (navigator as any).connection;
+    if (c?.addEventListener) c.addEventListener("change", update);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      if (c?.removeEventListener) c.removeEventListener("change", update);
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+
+  const dataSaver =
+    dataSaverPref === "on" ||
+    (dataSaverPref === "auto" && (net.slow || !net.online));
+  const pollMs = useCallback(
+    (baseMs: number) => (dataSaver ? Math.max(baseMs * 5, 20000) : baseMs),
+    [dataSaver]
+  );
 
   const toast = useCallback((msg: string, kind: ToastKind = "info") => {
     const id = ++toastId.current;
@@ -147,8 +200,10 @@ export function Store({ children }: { children: React.ReactNode }) {
     meta, scopes, scope, setScope, settings, original, dirty, loading, error,
     patch, reload, save, revert, toast, toasts,
     theme, toggleTheme: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
-    lang, setLang: () => {}, toggleLang: () => {},
+    lang, setLang: setLangState, toggleLang: () => setLangState((l) => (l === "ar" ? "en" : "ar")),
     autoApply, toggleAutoApply: () => setAutoApply((a) => !a),
+    dataSaver, dataSaverPref, setDataSaverPref,
+    online: net.online, effectiveType: net.et, pollMs,
   };
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>;

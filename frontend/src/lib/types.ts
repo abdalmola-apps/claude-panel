@@ -38,9 +38,13 @@ export interface Agent {
   tools: string[];
   model: string;
   effort: string;
+  maxTurns: string;
   body: string;
   path: string;
   source: string;
+  // frontmatter keys the panel doesn't model (color, permission-mode, …);
+  // carried through on load so a Save round-trip never drops them.
+  extra?: Record<string, unknown>;
 }
 
 export interface MemoryEntry {

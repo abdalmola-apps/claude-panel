@@ -15,7 +15,7 @@
   --border-2:  #2d343f;
   --text:      #e6e9ef;
   --text-2:    #aab2c0;
-  --muted:     #6e7681;
+  --muted:     #8b94a1;  /* >=4.5:1 on --bg and --panel (WCAG AA) */
   --accent:    #6e79d6;
   --accent-2:  #8891e6;
   --accent-bg: #6e79d622;
@@ -46,7 +46,7 @@
   --border-2:  #d4dae2;
   --text:      #1b1f26;
   --text-2:    #4a5361;
-  --muted:     #8a93a0;
+  --muted:     #5f6875;  /* >=4.5:1 on --bg and --panel (WCAG AA) */
   --accent:    #4f5bd5;
   --accent-2:  #3a46c0;
   --accent-bg: #4f5bd515;
@@ -131,9 +131,12 @@ body {
   color: var(--text-2);
   cursor: pointer;
   user-select: none;
-  font-weight: 500;
+  font: inherit; font-weight: 500;
+  text-align: start; width: 100%;
+  background: transparent;
   border: 1px solid transparent;
 }
+.nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .nav-item:hover { background: var(--panel); color: var(--text); }
 .nav-item.active { background: var(--accent-bg); color: var(--text); border-color: var(--accent); }
 .nav-item .ico { width: 16px; text-align: center; opacity: 0.85; }
@@ -257,7 +260,7 @@ select { cursor: pointer; appearance: none;
 
 /* toggle */
 .toggle {
-  --w: 38px; --h: 22px;
+  --w: 42px; --h: 24px;
   width: var(--w); height: var(--h);
   border-radius: 999px; background: var(--border-2);
   position: relative; cursor: pointer; flex-shrink: 0;
@@ -265,11 +268,12 @@ select { cursor: pointer; appearance: none;
 }
 .toggle::after {
   content: ""; position: absolute; top: 3px; inset-inline-start: 3px;
-  width: 16px; height: 16px; border-radius: 50%;
+  width: 18px; height: 18px; border-radius: 50%;
   background: #fff; transition: inset-inline-start 0.15s;
 }
+.toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toggle[aria-checked="true"] { background: var(--accent); }
-.toggle[aria-checked="true"]::after { inset-inline-start: 19px; }
+.toggle[aria-checked="true"]::after { inset-inline-start: 21px; }
 
 /* segmented / radio */
 .seg { display: inline-flex; background: var(--bg-2); border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 2px; gap: 2px; flex-wrap: wrap; }
@@ -288,10 +292,12 @@ select { cursor: pointer; appearance: none;
   background: var(--raised); border: 1px solid var(--border-2);
   font-size: 12px; font-family: var(--mono);
 }
-.chip button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px; border-radius: 50%; }
+.chip button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; border-radius: 50%; min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .chip button:hover { color: var(--deny); }
-.chip.add { cursor: pointer; color: var(--text-2); padding-inline: 10px; }
+.chip button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chip.add { cursor: pointer; color: var(--text-2); padding-inline: 10px; font: inherit; font-size: 12px; font-family: var(--mono); }
 .chip.add:hover { border-color: var(--accent); color: var(--text); }
+.chip.add:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* badges */
 .badge { font-size: 10.5px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; padding: 2px 7px; border-radius: 5px; }
@@ -322,10 +328,14 @@ select { cursor: pointer; appearance: none;
   border-radius: 6px; padding: 5px 7px; word-break: break-all;
 }
 .rule .txt { flex: 1; }
-.rule .acts { display: none; gap: 2px; flex-shrink: 0; }
-.rule:hover .acts { display: flex; }
-.rule .acts button { border: none; background: var(--raised); color: var(--text-2); cursor: pointer; border-radius: 4px; padding: 1px 6px; font-size: 11px; }
+/* opacity (not display:none) keeps the buttons in the tab order so keyboard
+   users can reach them; :focus-within then reveals them. */
+.rule .acts { display: flex; gap: 2px; flex-shrink: 0; opacity: 0; transition: opacity 0.12s; }
+.rule:hover .acts, .rule:focus-within .acts { opacity: 1; }
+.rule .acts button { border: none; background: var(--raised); color: var(--text-2); cursor: pointer; border-radius: 4px; padding: 2px 7px; font-size: 11px; min-height: 22px; }
 .rule .acts button:hover { color: var(--text); background: var(--border-2); }
+.rule .acts button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (pointer: coarse) { .rule .acts { opacity: 1; } }
 .perm-col .add-rule { padding: 8px; border-block-start: 1px solid var(--border); display: flex; gap: 6px; }
 
 /* ------------------------------------------------------------------ *
@@ -335,8 +345,9 @@ select { cursor: pointer; appearance: none;
 .agent-list { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
 .agent-list .search { padding: 8px; border-block-end: 1px solid var(--border); }
 .agent-list .items { max-height: 560px; overflow-y: auto; }
-.agent-item { padding: 9px 12px; border-block-end: 1px solid var(--border); cursor: pointer; }
+.agent-item { padding: 9px 12px; border: 0; border-block-end: 1px solid var(--border); cursor: pointer; font: inherit; color: inherit; background: transparent; display: block; }
 .agent-item:hover { background: var(--panel-2); }
+.agent-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .agent-item.active { background: var(--accent-bg); box-shadow: inset 3px 0 0 var(--accent); }
 .agent-item .nm { font-weight: 600; display: flex; align-items: center; gap: 7px; }
 .agent-item .ds { color: var(--muted); font-size: 11.5px; margin-top: 2px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -398,9 +409,25 @@ html[dir="rtl"] .save-bar { transform: translateX(50%); }
 a.link { color: var(--accent-2); text-decoration: none; }
 a.link:hover { text-decoration: underline; }
 
+/* mobile navigation: the sidebar becomes an off-canvas drawer toggled by the
+   topbar hamburger; hidden controls below are shown only at mobile width. */
+.hamburger { display: none; }
+.sidebar-backdrop { display: none; }
+
 @media (max-width: 760px) {
   .app { grid-template-columns: 1fr; grid-template-areas: "topbar" "main"; }
-  .sidebar { display: none; }
+  .sidebar {
+    display: flex;
+    position: fixed; inset-block: 0; inset-inline-start: 0;
+    width: 260px; max-width: 82vw; z-index: 300;
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--shadow);
+  }
+  html[dir="rtl"] .sidebar { transform: translateX(105%); }
+  .sidebar.open { transform: none; }
+  .sidebar-backdrop { display: block; position: fixed; inset: 0; background: #0007; z-index: 250; }
+  .hamburger { display: inline-flex; }
   .perm-cols { grid-template-columns: 1fr; }
   .agent-layout { grid-template-columns: 1fr; }
   .form-grid { grid-template-columns: 1fr; }

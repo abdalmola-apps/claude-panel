@@ -40,6 +40,7 @@ export default function App() {
   };
   const [section, setSection] = useState<Section>("settings");
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
   const [agents, setAgents] = useState<Agent[]>([]);
 
   useEffect(() => { api.listAgents().then((r) => setAgents(r.agents)).catch(() => {}); }, [section]);
@@ -100,11 +101,18 @@ export default function App() {
 
   return (
     <div className="app">
-      <Sidebar nav={nav} active={section} onNav={(id) => setSection(id as Section)} />
+      <Sidebar
+        nav={nav}
+        active={section}
+        onNav={(id) => setSection(id as Section)}
+        open={navOpen}
+        onClose={() => setNavOpen(false)}
+      />
       <TopBar
         section={TITLES[section]}
         scoped={["settings", "permissions", "ultra", "plugins", "hooks"].includes(section)}
         onOpenCmd={() => setCmdOpen(true)}
+        onToggleNav={() => setNavOpen((o) => !o)}
       />
       <main className="main">
         {section === "settings" && <SettingsPage />}

@@ -7,7 +7,7 @@ import { Chips, Modal, Pager, paginate, Select, useConfirm } from "../components
 const LIST_PAGE = 12;
 
 const blank = (): Agent => ({
-  name: "", description: "", tools: ["Read", "Grep", "Glob"], model: "", effort: "", body: "", path: "", source: "user",
+  name: "", description: "", tools: ["Read", "Grep", "Glob"], model: "", effort: "", maxTurns: "", body: "", path: "", source: "user",
 });
 
 // ── person presentation (derived, never stored) ─────────────────────────────
@@ -152,11 +152,13 @@ export function AgentsPage() {
               <div className="empty-state" style={{ padding: 20, fontSize: 12.5 }}>No teammates here yet.</div>
             )}
             {pageAgents.map((a) => (
-              <div
+              <button
+                type="button"
                 key={a.name}
                 className={"agent-item" + (sel === a.name ? " active" : "")}
+                aria-pressed={sel === a.name}
                 onClick={() => open(a)}
-                style={{ display: "flex", gap: 10, alignItems: "center" }}
+                style={{ display: "flex", gap: 10, alignItems: "center", width: "100%", textAlign: "start" }}
               >
                 <Avatar name={a.name} />
                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -168,7 +170,7 @@ export function AgentsPage() {
                     {roleLine(a.description) || <span className="mono">{a.name}.md</span>}
                   </div>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
           <Pager page={lp} pageCount={listPages} onPage={setListPage} />
@@ -192,6 +194,7 @@ export function AgentsPage() {
                     <code className="mono">{draft.name || "new-agent"}.md</code>
                     <span>· {draft.model ? shortModel(draft.model) : "inherits model"}</span>
                     {draft.effort && <span>· {draft.effort} effort</span>}
+                    {draft.maxTurns && <span>· max {draft.maxTurns} turns</span>}
                     <span>· {draft.tools.length ? `${draft.tools.length} skill${draft.tools.length === 1 ? "" : "s"}` : "all tools"}</span>
                     {current && <span>· {current.source}</span>}
                   </div>
@@ -210,11 +213,22 @@ export function AgentsPage() {
                 <div className="form-grid">
                   <div className="field">
                     <label>Model <span style={{ color: "var(--muted)", fontWeight: 400 }}>— capability tier</span></label>
-                    <Select value={draft.model} options={meta?.models ?? []} allowEmpty="(inherit)" onChange={(v) => setDraft({ ...draft, model: v })} />
+                    <Select label="Model" value={draft.model} options={meta?.models ?? []} allowEmpty="(inherit)" onChange={(v) => setDraft({ ...draft, model: v })} />
                   </div>
                   <div className="field">
-                    <label>Effort</label>
-                    <Select value={draft.effort} options={meta?.efforts ?? []} allowEmpty="(inherit)" onChange={(v) => setDraft({ ...draft, effort: v })} />
+                    <label>Effort <span style={{ color: "var(--muted)", fontWeight: 400 }}>— reasoning depth; lower is faster on small tasks</span></label>
+                    <Select label="Effort" value={draft.effort} options={meta?.efforts ?? []} allowEmpty="(inherit)" onChange={(v) => setDraft({ ...draft, effort: v })} />
+                  </div>
+                  <div className="field">
+                    <label>Max turns <span style={{ color: "var(--muted)", fontWeight: 400 }}>— cap on agentic turns; blank = no cap</span></label>
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      placeholder="none"
+                      value={draft.maxTurns}
+                      onChange={(e) => setDraft({ ...draft, maxTurns: e.target.value.replace(/[^0-9]/g, "").replace(/^0+/, "") })}
+                    />
                   </div>
                 </div>
                 <div className="field">

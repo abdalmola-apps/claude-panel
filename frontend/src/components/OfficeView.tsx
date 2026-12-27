@@ -161,7 +161,15 @@ export function OfficeView({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const api = useRef<any>({ roles, agentNames, onPick, onMove, grid, animated: [], supPivot: null });
 
-  useEffect(() => { api.current.roles = roles; api.current.agentNames = agentNames; api.current.onPick = onPick; api.current.onMove = onMove; api.current.grid = grid; api.current.rebuild?.(); }, [roles, agentNames, onPick, onMove, grid]);
+  // Keep the latest props/callbacks on the api ref every render (cheap), but
+  // only tear down + rebuild the scene when the DATA that shapes it actually
+  // changes — not on every poll-driven re-render or fresh callback identity.
+  useEffect(() => {
+    api.current.roles = roles; api.current.agentNames = agentNames;
+    api.current.onPick = onPick; api.current.onMove = onMove; api.current.grid = grid;
+    const key = JSON.stringify([roles, agentNames, grid]);
+    if (key !== api.current._key) { api.current._key = key; api.current.rebuild?.(); }
+  }, [roles, agentNames, onPick, onMove, grid]);
 
   useEffect(() => {
     const mount = mountRef.current!;
@@ -366,6 +374,8 @@ export function OfficeView({
 
     api.current.rebuild = () => { buildRoom(); buildTeam(); };
     buildRoom(); buildTeam();
+    // mark the content key as built so the sync effect doesn't rebuild again on mount
+    api.current._key = JSON.stringify([api.current.roles, api.current.agentNames, api.current.grid]);
 
     const obs = new MutationObserver(() => api.current.rebuild());
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
 import { tildePath } from "../lib/util";
@@ -61,25 +61,37 @@ function base(path: string) {
   return p[p.length - 1] || path;
 }
 
+// stable identity so OfficeView's sync effect never rebuilds on a fresh closure
+const NOOP = () => {};
+
 export function ActivityPage() {
-  const { toast, meta } = useStore();
+  const { toast, meta, pollMs, dataSaver } = useStore();
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [stopping, setStopping] = useState<Worker | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [agents, setAgents] = useState<SessionAgent[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [show3d, setShow3d] = useState(false);
+  const [connLost, setConnLost] = useState(false);
 
   const refresh = useCallback(async () => {
-    try { const r = await api.activity(); setWorkers(r.workers); } catch { /* keep last */ }
+    try { const r = await api.activity(); setWorkers(r.workers); setConnLost(false); }
+    catch { setConnLost(true); /* keep last snapshot */ }
     finally { setLoaded(true); }
   }, []);
 
   useEffect(() => {
     refresh();
-    const id = setInterval(refresh, 4000);
+    const id = setInterval(refresh, pollMs(4000));
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refresh, pollMs]);
+
+  // if the session we're viewing drops out of the roster, collapse back to the
+  // list — otherwise its per-session poll keeps firing on a dead session
+  useEffect(() => {
+    if (detailId && loaded && !workers.some((w) => w.sessionId === detailId)) setDetailId(null);
+  }, [workers, detailId, loaded]);
 
   // load the session's agent roster while the detail modal is open
   useEffect(() => {
@@ -87,9 +99,9 @@ export function ActivityPage() {
     let alive = true;
     const load = () => api.sessionAgents(detailId).then((r) => { if (alive) setAgents(r.agents); }).catch(() => {});
     load();
-    const id = setInterval(load, 4000);
+    const id = setInterval(load, pollMs(4000));
     return () => { alive = false; clearInterval(id); };
-  }, [detailId]);
+  }, [detailId, pollMs]);
 
   const head = workers.find((w) => w.status === "working");
   const detail = detailId ? workers.find((w) => w.sessionId === detailId) : null;
@@ -107,20 +119,25 @@ export function ActivityPage() {
     } finally { setBusy(false); }
   };
 
-  const seats: GridSeat[] = (agents || []).map((a) => {
+  const seats: GridSeat[] = useMemo(() => (agents || []).map((a) => {
     const s = AGENT_STATUS[a.status] || AGENT_STATUS.hold;
     return { key: a.type, line1: `${s.icon} ${a.type}`, line2: `${a.count} task${a.count > 1 ? "s" : ""} · ${s.label}`, colorHex: s.c };
-  });
+  }), [agents]);
 
   return (
     <div className="main-inner">
       {!detail && (<>
+      {connLost && (
+        <div className="warn" style={{ marginBottom: 12 }}>
+          <span className="i">⚠</span> Connection lost — showing the last known state. Retrying…
+        </div>
+      )}
       <div className="page-head">
         <h1>Who&rsquo;s Working <span className="badge neutral" style={{ verticalAlign: "middle" }}>{workers.length}</span></h1>
         <p>
           Every running Claude Code session on this machine, live — each one is a “worker” with its current
           task, derived phase, and recent steps. <b>Click a session</b> for full details — which sub-agent is
-          working now and the step-by-step activity. Refreshes every 4&nbsp;seconds. You can <b>stop</b> a session;
+          working now and the step-by-step activity. Refreshes every 4&nbsp;seconds{dataSaver ? " (slowed in data saver)" : ""}. You can <b>stop</b> a session;
           redirecting a running one from here isn&rsquo;t possible — stop it, or type in its own terminal.
         </p>
       </div>
@@ -158,8 +175,12 @@ export function ActivityPage() {
           return (
             <div
               key={w.sessionId}
+              role="button"
+              tabIndex={0}
               onClick={() => setDetailId(w.sessionId)}
-              title="Click for session details"
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailId(w.sessionId); } }}
+              title="Open session details"
+              aria-label={`Session details for ${base(w.project)}`}
               style={{
                 border: "1px solid var(--border)", borderRadius: "var(--radius, 8px)",
                 background: "var(--panel)", padding: 14, display: "flex", flexDirection: "column", gap: 10,
@@ -236,12 +257,19 @@ export function ActivityPage() {
               <div className="pg-empty" style={{ padding: 30 }}>Reading the session…</div>
             ) : agents.length === 0 ? (
               <div className="pg-empty" style={{ padding: 30 }}>This session hasn’t spawned any sub-agents yet — it’s working on its own.</div>
+            ) : (dataSaver && !show3d) ? (
+              <div className="pg-empty" style={{ padding: 30, textAlign: "center" }}>
+                <div style={{ marginBottom: 10, color: "var(--muted)" }}>
+                  Data saver is on — the 3D office (~0.5&nbsp;MB) isn’t loaded on this connection.
+                </div>
+                <button className="btn sm" onClick={() => setShow3d(true)}>Load 3D office</button>
+              </div>
             ) : (
               <Suspense fallback={<div className="pg-empty" style={{ padding: 30 }}>Loading the 3D office…</div>}>
                 <OfficeView
                   grid={seats}
                   title={base(detail.project)}
-                  onPick={() => {}}
+                  onPick={NOOP}
                   legend={<>
                     <span className="ov-chip"><i style={{ background: AGENT_STATUS.working.hex }} />Working now</span>
                     <span className="ov-chip"><i style={{ background: AGENT_STATUS.waiting.hex }} />Waiting</span>

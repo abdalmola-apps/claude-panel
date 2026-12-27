@@ -13,7 +13,8 @@ const MODE_LABEL: Record<string, string> = {
 };
 
 export function SettingsPage() {
-  const { settings, patch, meta, autoApply, scope, scopes } = useStore();
+  const { settings, patch, meta, autoApply, scope, scopes,
+    dataSaver, dataSaverPref, setDataSaverPref, online, effectiveType } = useStore();
   const t = useT();
   if (!settings || !meta) return null;
   const active = scopes.find((s) => (s.kind === "user" ? scope === "" : s.path === scope));
@@ -40,6 +41,7 @@ export function SettingsPage() {
       <Card title={t("Core", "الأساسية")}>
         <Row title={t("Permission mode", "وضع الصلاحيات")} desc={t("How tool calls are gated. bypass = no prompts (your CLAUDE.md stop-and-confirm still applies).", "كيفية ضبط استدعاءات الأدوات. bypass = بلا مطالبات (تبقى قاعدة التوقّف والتأكيد في CLAUDE.md سارية).")}>
           <Segmented
+            label={t("Permission mode", "وضع الصلاحيات")}
             value={perms.defaultMode ?? "default"}
             options={meta.modes.map((m) => ({ value: m, label: MODE_LABEL[m] ?? m }))}
             onChange={(v) => patch((s) => { s.permissions = { ...(s.permissions ?? {}), defaultMode: v }; })}
@@ -47,6 +49,7 @@ export function SettingsPage() {
         </Row>
         <Row title={t("Model", "النموذج")} desc={t("Default model for the session.", "النموذج الافتراضي للجلسة.")}>
           <Select
+            label={t("Model", "النموذج")}
             value={settings.model ?? ""}
             options={meta.models}
             allowEmpty={t("(unset)", "(غير محدد)")}
@@ -55,6 +58,7 @@ export function SettingsPage() {
         </Row>
         <Row title={t("Effort level", "مستوى الجهد")} desc={t("Reasoning effort.", "جهد الاستدلال.")}>
           <Select
+            label={t("Effort level", "مستوى الجهد")}
             value={settings.effortLevel ?? ""}
             options={meta.efforts}
             allowEmpty={t("(unset)", "(غير محدد)")}
@@ -66,6 +70,7 @@ export function SettingsPage() {
       <Card title={t("Auto-compact", "الضغط التلقائي")} sub={t("when the context window fills", "عند امتلاء نافذة السياق")}>
         <Row title={t("Enable auto-compact", "تفعيل الضغط التلقائي")} desc={t("Default is on. Off also disables idle compaction; /compact still works.", "التفعيل افتراضي. الإيقاف يُعطِّل أيضًا الضغط عند الخمول؛ لا يزال /compact يعمل.")}>
           <Toggle
+            label={t("Enable auto-compact", "تفعيل الضغط التلقائي")}
             on={settings.autoCompactEnabled !== false}
             onChange={(v) => patch((s) => { s.autoCompactEnabled = v; })}
           />
@@ -96,6 +101,36 @@ export function SettingsPage() {
               if (Number.isFinite(n)) s.autoCompactWindow = n;
               else delete s.autoCompactWindow;
             })}
+          />
+        </Row>
+      </Card>
+
+      <Card title={t("Panel data usage", "استهلاك بيانات اللوحة")} sub={t("for low or metered connections — stored in this browser, not settings.json", "للاتصالات الضعيفة أو المحدودة — يُحفظ في هذا المتصفح، لا في settings.json")}>
+        <Row
+          title={t("Data saver", "موفّر البيانات")}
+          desc={<>
+            {t(
+              "Auto turns it on when the browser reports a slow or metered link. When on, the panel polls far less often and won’t auto-load the 3D office (~0.5 MB).",
+              "يفعّله «تلقائي» عندما يبلّغ المتصفح عن اتصال بطيء أو محدود. عند التفعيل تقلّل اللوحة التحديث كثيرًا ولا تحمّل المكتب ثلاثي الأبعاد تلقائيًا (~0.5 ميغابايت)."
+            )}
+            <br />
+            <span style={{ color: "var(--muted)" }}>
+              {t("Now: ", "الحالة: ")}
+              <b style={{ color: dataSaver ? "var(--accent)" : "var(--muted)" }}>{dataSaver ? t("ON", "مُفعّل") : t("off", "مُعطّل")}</b>
+              {!online && <> · <b style={{ color: "var(--deny, #e05555)" }}>{t("offline", "غير متصل")}</b></>}
+              {effectiveType && <> · {t("link", "الاتصال")}: <code className="mono">{effectiveType}</code></>}
+            </span>
+          </>}
+        >
+          <Segmented
+            label={t("Data saver", "موفّر البيانات")}
+            value={dataSaverPref}
+            options={[
+              { value: "auto", label: t("Auto", "تلقائي") },
+              { value: "on", label: t("On", "تشغيل") },
+              { value: "off", label: t("Off", "إيقاف") },
+            ]}
+            onChange={(v) => setDataSaverPref(v)}
           />
         </Row>
       </Card>

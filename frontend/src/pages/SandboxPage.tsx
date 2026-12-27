@@ -24,21 +24,22 @@ function Step({ ok, title, children }: { ok: boolean; title: string; children?: 
 }
 
 export function SandboxPage() {
-  const { toast } = useStore();
+  const { toast, pollMs } = useStore();
   const [st, setSt] = useState<SandboxStatus | null>(null);
   const [stats, setStats] = useState<SandboxStats | null>(null);
   const [workdir, setWorkdir] = useState("");
   const [busy, setBusy] = useState(false);
+  const [connLost, setConnLost] = useState(false);
 
   const refresh = useCallback(async () => {
-    try { setSt(await api.sandboxStatus()); } catch { /* keep last */ }
+    try { setSt(await api.sandboxStatus()); setConnLost(false); } catch { setConnLost(true); /* keep last */ }
   }, []);
   const refreshStats = useCallback(async () => {
     try { setStats(await api.sandboxStats()); }
     catch (e: any) { setStats({ configured: true, ok: false, error: e.message || String(e) }); }
   }, []);
 
-  useEffect(() => { refresh(); const id = setInterval(refresh, 5000); return () => clearInterval(id); }, [refresh]);
+  useEffect(() => { refresh(); const id = setInterval(refresh, pollMs(5000)); return () => clearInterval(id); }, [refresh, pollMs]);
   useEffect(() => { refreshStats(); }, [refreshStats]);
   useEffect(() => { if (st && !workdir) setWorkdir(st.defaultWorkdir); }, [st, workdir]);
 
@@ -75,6 +76,10 @@ export function SandboxPage() {
           (<code className="mono">managed-agents-2026-04-01</code>). Nothing is sent anywhere until you&rsquo;re configured.
         </p>
       </div>
+
+      {connLost && (
+        <div className="warn"><span className="i">⚠</span> Connection lost — showing the last known state. Retrying…</div>
+      )}
 
       <Card title="Setup" sub={ready ? "all set" : "finish these to activate"}>
         <Step ok={st.antInstalled} title="Anthropic `ant` CLI (the worker binary)">

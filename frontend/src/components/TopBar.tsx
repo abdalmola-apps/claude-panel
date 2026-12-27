@@ -1,11 +1,12 @@
 import { useStore } from "../lib/store";
 import { useT } from "../lib/i18n";
 
-export function TopBar({ section, scoped, onOpenCmd }: { section: string; scoped: boolean; onOpenCmd: () => void }) {
-  const { dirty, save, revert, reload, theme, toggleTheme, autoApply, toggleAutoApply, scopes, scope, setScope } = useStore();
+export function TopBar({ section, scoped, onOpenCmd, onToggleNav }: { section: string; scoped: boolean; onOpenCmd: () => void; onToggleNav?: () => void }) {
+  const { dirty, save, revert, reload, theme, toggleTheme, autoApply, toggleAutoApply, scopes, scope, setScope, dataSaver, online, lang, toggleLang } = useStore();
   const t = useT();
   return (
     <header className="topbar">
+      <button className="btn ghost icon hamburger" aria-label={t("Open navigation", "فتح القائمة")} onClick={onToggleNav}>☰</button>
       <span className="crumb">
         {t("Claude", "كلود")}&nbsp;/&nbsp;<b>{section}</b>
       </span>
@@ -24,6 +25,17 @@ export function TopBar({ section, scoped, onOpenCmd }: { section: string; scoped
         </select>
       )}
       <div className="spacer" />
+      {(!online || dataSaver) && (
+        <span
+          className="auto-pill"
+          title={!online
+            ? t("You appear offline — the panel has paused most polling", "يبدو أنك غير متصل — أوقفت اللوحة معظم التحديثات")
+            : t("Data saver is on — the panel polls less and defers the 3D office", "موفّر البيانات مُفعّل — تقلّل اللوحة التحديث وتؤجّل المكتب ثلاثي الأبعاد")}
+        >
+          <span className="dot-on" style={!online ? { background: "var(--deny, #e05555)" } : undefined} />
+          {!online ? t("Offline", "غير متصل") : t("Data saver", "موفّر البيانات")}
+        </span>
+      )}
       {autoApply ? (
         <span className="auto-pill" title={t("Auto-apply is ON — edits save to disk automatically, no Save step", "التطبيق التلقائي مُفعّل — تُحفظ التعديلات تلقائيًا دون خطوة حفظ")}>
           <span className="dot-on" /> {t("Auto-apply", "تطبيق تلقائي")}
@@ -42,6 +54,14 @@ export function TopBar({ section, scoped, onOpenCmd }: { section: string; scoped
         {t("Auto", "تلقائي")} {autoApply ? "●" : "○"}
       </button>
       <button className="btn ghost icon" title={t("Reload from disk", "إعادة التحميل من القرص")} onClick={() => reload()}>⟳</button>
+      <button
+        className="btn ghost sm"
+        title={lang === "ar" ? "التبديل إلى الإنجليزية" : "Switch to Arabic (العربية)"}
+        aria-label={lang === "ar" ? "Switch to English" : "Switch to Arabic"}
+        onClick={toggleLang}
+      >
+        {lang === "ar" ? "EN" : "ع"}
+      </button>
       <button className="btn ghost icon" title={t("Toggle theme", "تبديل السمة")} onClick={toggleTheme}>
         {theme === "dark" ? "☾" : "☀"}
       </button>

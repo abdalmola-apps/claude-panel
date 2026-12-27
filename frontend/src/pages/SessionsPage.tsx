@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type { RunningProc, Session } from "../lib/types";
 import { Card, Pager } from "../components/ui";
+import { useStore } from "../lib/store";
 import { useT } from "../lib/i18n";
 
 const PAGE = 20;
@@ -25,14 +26,16 @@ function kb(n: number): string {
 
 export function SessionsPage() {
   const tr = useT();
+  const { pollMs, dataSaver } = useStore();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [running, setRunning] = useState<RunningProc[]>([]);
   const [total, setTotal] = useState(0);
   const [workingTotal, setWorkingTotal] = useState(0);
   const [page, setPage] = useState(0);
   const [q, setQ] = useState("");
-  const [auto, setAuto] = useState(true);
+  const [auto, setAuto] = useState(!dataSaver);
   const [loading, setLoading] = useState(true);
+  const [connLost, setConnLost] = useState(false);
   const timer = useRef<number | null>(null);
 
   const load = async (p = page) => {
@@ -42,17 +45,18 @@ export function SessionsPage() {
       setRunning(r.running);
       setTotal(r.total);
       setWorkingTotal(r.workingTotal);
-    } catch { /* transient */ }
+      setConnLost(false);
+    } catch { setConnLost(true); /* keep last */ }
     setLoading(false);
   };
 
   useEffect(() => { setLoading(true); load(page); /* eslint-disable-next-line */ }, [page]);
   useEffect(() => {
     if (timer.current) window.clearInterval(timer.current);
-    if (auto) timer.current = window.setInterval(() => load(page), 7000);
+    if (auto) timer.current = window.setInterval(() => load(page), pollMs(7000));
     return () => { if (timer.current) window.clearInterval(timer.current); };
     // eslint-disable-next-line
-  }, [auto, page]);
+  }, [auto, page, pollMs]);
 
   const pageCount = Math.max(1, Math.ceil(total / PAGE));
   const t = q.trim().toLowerCase();
@@ -71,6 +75,10 @@ export function SessionsPage() {
         <h1>{tr("Sessions", "الجلسات")}</h1>
         <p>{tr("Claude Code sessions from", "جلسات Claude Code من")} <code className="mono">~/.claude/projects</code>. {total} {tr("total", "إجمالي")} · {workingTotal} {tr("active now", "نشِط الآن")} · {running.length} {tr("process(es) running", "عملية/عمليات قيد التشغيل")}.</p>
       </div>
+
+      {connLost && (
+        <div className="warn"><span className="i">⚠</span> {tr("Connection lost — showing the last known state.", "انقطع الاتصال — تُعرض آخر حالة معروفة.")}</div>
+      )}
 
       <div style={{ display: "flex", gap: 10, marginBottom: 14, alignItems: "center" }}>
         <input type="text" placeholder={tr("Search this page by prompt, project, or id…", "ابحث في هذه الصفحة بالموجّه أو المشروع أو المعرّف…")} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 400 }} />

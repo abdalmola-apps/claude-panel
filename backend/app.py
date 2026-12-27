@@ -21,11 +21,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 HOME = Path.home()
@@ -38,13 +40,48 @@ BACKUP_DIR = CLAUDE_DIR / ".claude-control-backups"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 app = FastAPI(title="Claude Control", version="1.0.0")
-# Permissive CORS is harmless here: the server is bound to loopback only.
+
+# --- loopback-only access control ----------------------------------------- #
+# The panel reads and writes your real ~/.claude config and can spawn the
+# `claude` CLI, so it must never be driven from another origin. Binding to
+# 127.0.0.1 stops other machines but NOT a web page you have open, so we also:
+#   * pin CORS to the panel's own loopback origins,
+#   * reject any request whose Host header is not loopback (anti-DNS-rebinding),
+#   * reject state-changing requests that carry a foreign Origin (CSRF).
+# Override the allowed origins with CLAUDE_CONTROL_ALLOWED_ORIGINS (comma-sep).
+def _loopback_origins() -> set[str]:
+    raw = os.environ.get("CLAUDE_CONTROL_ALLOWED_ORIGINS", "").strip()
+    if raw:
+        return {o.strip() for o in raw.split(",") if o.strip()}
+    out: set[str] = set()
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        for port in ("8787", "5173", "5174"):
+            out.add(f"http://{host}:{port}")
+    return out
+
+
+_ALLOWED_ORIGINS = _loopback_origins()
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(_ALLOWED_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _loopback_guard(request: Request, call_next):
+    host = request.headers.get("host") or ""
+    hostname = host.rsplit(":", 1)[0] if host else ""
+    if hostname and hostname not in _ALLOWED_HOSTS:
+        return JSONResponse({"detail": "refused: non-loopback Host header"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin and origin not in _ALLOWED_ORIGINS:
+            return JSONResponse({"detail": "refused: cross-origin request"}, status_code=403)
+    return await call_next(request)
 
 
 # --------------------------------------------------------------------------- #
@@ -73,6 +110,26 @@ def _backup(path: Path) -> str | None:
     return str(dest)
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Write text so a reader always sees either the old or the new COMPLETE
+    file — never a half-written one. Writes to a temp file in the same
+    directory, fsyncs, then os.replace (atomic on the same filesystem)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _settings_scope_ok(p: Path) -> Path:
     """Allow only <...>/.claude/settings.json|settings.local.json under HOME."""
     rp = p.resolve()
@@ -86,51 +143,97 @@ def _settings_scope_ok(p: Path) -> Path:
 
 
 def _parse_frontmatter(text: str) -> tuple[dict, str]:
-    """Return (flat frontmatter dict, body). Tolerant of the simple YAML
-    subset used by agent and memory files, including one level of nesting
-    (metadata: / type:)."""
+    """Return (frontmatter dict, body). Tolerant of the simple YAML subset used
+    by agent and memory files: inline `key: value`, one level of nesting
+    (metadata: / type:), AND block-list form
+
+        tools:
+          - Read
+          - Grep
+
+    An empty-valued key becomes a list if `- item` lines follow it, a dict if
+    nested `key: value` lines follow, else an empty dict."""
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.DOTALL)
     if not m:
         return {}, text
     raw, body = m.group(1), m.group(2)
     fm: dict = {}
-    current_parent: str | None = None
+    parent: str | None = None
     for line in raw.splitlines():
         if not line.strip():
             continue
         indented = line[0] in " \t"
+        stripped = line.strip()
+        # block-list item under a parent key
+        if indented and parent is not None and stripped.startswith("- "):
+            if not isinstance(fm.get(parent), list):
+                fm[parent] = []
+            fm[parent].append(stripped[2:].strip())
+            continue
         if ":" not in line:
             continue
         key, val = line.split(":", 1)
         key, val = key.strip(), val.strip()
-        if indented and current_parent:
-            fm.setdefault(current_parent, {})
-            if isinstance(fm[current_parent], dict):
-                fm[current_parent][key] = val
+        if indented and parent is not None:
+            if not isinstance(fm.get(parent), dict):
+                fm[parent] = {}
+            fm[parent][key] = val
             continue
         if val == "":
-            current_parent = key
-            fm[key] = {}
+            parent = key
+            fm[key] = {}  # provisional — becomes list/dict if children follow
         else:
-            current_parent = None
+            parent = None
             fm[key] = val
     return fm, body
+
+
+_KNOWN_AGENT_FM = {"name", "description", "tools", "model", "effort", "maxTurns"}
 
 
 def _parse_agent(path: Path) -> dict:
     fm, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
     tools_raw = fm.get("tools", "")
-    tools = [t.strip() for t in str(tools_raw).split(",") if t.strip()] if tools_raw else []
+    if isinstance(tools_raw, list):
+        tools = [str(t).strip() for t in tools_raw if str(t).strip()]
+    elif tools_raw:
+        tools = [t.strip() for t in str(tools_raw).split(",") if t.strip()]
+    else:
+        tools = []
+    # carry through any frontmatter key the panel doesn't model (color,
+    # permission-mode, disable-model-invocation, …) so a load+Save round-trip
+    # never silently drops it.
+    extra = {k: v for k, v in fm.items() if k not in _KNOWN_AGENT_FM}
     return {
         "name": fm.get("name", path.stem),
         "description": fm.get("description", ""),
         "tools": tools,
         "model": fm.get("model", ""),
         "effort": fm.get("effort", ""),
+        "maxTurns": fm.get("maxTurns", ""),
+        "extra": extra,
         "body": body.strip(),
         "path": str(path),
         "source": "user",
     }
+
+
+def _emit_fm(lines: list[str], key: str, val) -> None:
+    """Render one frontmatter value in the simple YAML subset we parse back."""
+    if isinstance(val, list):
+        if not val:
+            return
+        lines.append(f"{key}:")
+        for it in val:
+            lines.append(f"  - {it}")
+    elif isinstance(val, dict):
+        if not val:
+            return
+        lines.append(f"{key}:")
+        for k, v in val.items():
+            lines.append(f"  {k}: {v}")
+    elif val not in (None, ""):
+        lines.append(f"{key}: {str(val).replace(chr(10), ' ')}")
 
 
 def _render_agent(name: str, data: dict) -> str:
@@ -139,12 +242,30 @@ def _render_agent(name: str, data: dict) -> str:
     if desc:
         lines.append(f"description: {desc}")
     tools = data.get("tools") or []
+    if isinstance(tools, str):  # tolerate a comma-string instead of a list
+        tools = [t.strip() for t in tools.split(",") if t.strip()]
     if tools:
-        lines.append("tools: " + ", ".join(tools))
+        lines.append("tools: " + ", ".join(str(t) for t in tools))
     if data.get("model"):
         lines.append(f"model: {data['model']}")
+    mt = data.get("maxTurns")
+    if mt not in (None, "", 0, "0"):
+        try:
+            mt_int = int(str(mt).strip())
+            if mt_int > 0:
+                lines.append(f"maxTurns: {mt_int}")
+        except (TypeError, ValueError):
+            pass
     if data.get("effort"):
         lines.append(f"effort: {data['effort']}")
+    # re-emit any carried-through unmodeled frontmatter keys
+    extra = data.get("extra")
+    if isinstance(extra, dict):
+        _reserved = _KNOWN_AGENT_FM | {"body", "path", "source", "dir", "extra"}
+        for k, v in extra.items():
+            if k in _reserved:
+                continue
+            _emit_fm(lines, str(k), v)
     lines.append("---")
     body = (data.get("body") or "").strip()
     return "\n".join(lines) + "\n" + body + "\n"
@@ -437,7 +558,7 @@ def put_settings(payload: dict = Body(...)):
     json.loads(text)  # paranoia round-trip
     target.parent.mkdir(parents=True, exist_ok=True)
     b = _backup(target)
-    target.write_text(text, encoding="utf-8")
+    _atomic_write(target, text)
     return {"ok": True, "backup": b, "path": str(target)}
 
 
@@ -475,10 +596,20 @@ def save_agent(name: str, data: dict = Body(...)):
     if not NAME_RE.match(name):
         raise HTTPException(400, "invalid agent name (use a-z, 0-9, -, _)")
     adir = _agents_dir_ok(Path(data["dir"])) if data.get("dir") else AGENTS_DIR
+    # validate body-supplied field shapes before they reach _render_agent
+    tools = data.get("tools")
+    if isinstance(tools, str):
+        data = {**data, "tools": [t.strip() for t in tools.split(",") if t.strip()]}
+    elif tools is not None and not isinstance(tools, list):
+        raise HTTPException(400, "tools must be a list of strings")
+    for fld in ("model", "effort", "description"):
+        v = data.get(fld)
+        if v is not None and not isinstance(v, str):
+            raise HTTPException(400, f"{fld} must be a string")
     path = adir / f"{name}.md"
     adir.mkdir(parents=True, exist_ok=True)
     _backup(path)
-    path.write_text(_render_agent(name, data), encoding="utf-8")
+    _atomic_write(path, _render_agent(name, data))
     return {"ok": True, "path": str(path), "agent": _parse_agent(path)}
 
 
@@ -529,7 +660,7 @@ def put_memory(payload: dict = Body(...)):
     if "memory" not in path.parts or not str(path).endswith(".md"):
         raise HTTPException(400, "refused: not a memory .md file")
     _backup(path)
-    path.write_text(content, encoding="utf-8")
+    _atomic_write(path, content)
     return {"ok": True, "path": str(path)}
 
 
@@ -1056,11 +1187,13 @@ def sandbox_worker_start(payload: dict = Body(...)):
     except Exception as e:
         raise HTTPException(400, f"cannot create workdir {workdir}: {e}")
     try:
-        lf = open(_SANDBOX_LOG, "ab")
-        p = subprocess.Popen(
-            ["ant", "beta:worker", "poll", "--workdir", workdir],
-            stdout=lf, stderr=lf, stdin=subprocess.DEVNULL, start_new_session=True,
-        )
+        # the child inherits its own dup of lf via fork; the parent must not
+        # keep the handle open (fd leak across start/stop cycles)
+        with open(_SANDBOX_LOG, "ab") as lf:
+            p = subprocess.Popen(
+                ["ant", "beta:worker", "poll", "--workdir", workdir],
+                stdout=lf, stderr=lf, stdin=subprocess.DEVNULL, start_new_session=True,
+            )
     except FileNotFoundError:
         raise HTTPException(400, "the Anthropic `ant` CLI is not installed")
     except Exception as e:
@@ -1150,7 +1283,7 @@ def save_workflow(payload: dict = Body(...)):
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         backup = str(BACKUP_DIR / f"{name}.js.{int(datetime.now().timestamp())}.bak")
         shutil.copy2(dest, backup)
-    dest.write_text(content, encoding="utf-8")
+    _atomic_write(dest, content)
     # Optional role-model sidecar so the builder can re-open this workflow losslessly.
     meta = payload.get("meta")
     if isinstance(meta, dict) and isinstance(meta.get("roles"), list):
@@ -1160,7 +1293,7 @@ def save_workflow(payload: dict = Body(...)):
             if side.exists():
                 BACKUP_DIR.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(side, BACKUP_DIR / f"{name}.team.json.{int(datetime.now().timestamp())}.bak")
-            side.write_text(blob, encoding="utf-8")
+            _atomic_write(side, blob)
     return {"ok": True, "path": str(dest), "backup": backup}
 
 
@@ -1190,7 +1323,10 @@ def delete_workflow(payload: dict = Body(...)):
 # --------------------------------------------------------------------------- #
 @app.get("/api/plugins/catalog")
 def plugins_catalog():
-    settings = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    try:
+        settings = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}
+    except (json.JSONDecodeError, OSError):
+        settings = {}  # a hand-broken settings.json shouldn't 500 the panel
     enabled = settings.get("enabledPlugins", {}) or {}
     markets = settings.get("extraKnownMarketplaces", {}) or {}
     out = []
@@ -1371,9 +1507,13 @@ def hooks_generate(payload: dict = Body(...)):
                 "hooks": None, "code": None, "raw": raw, "stderr": stderr}
 
     try:
+        # --permission-mode plan: the generator only needs to emit text, so run
+        # it with tool use disabled rather than inheriting the user's mode (which
+        # may be bypassPermissions). The prompt body is user-supplied, so this is
+        # the enforcement boundary, not the in-prompt "be safe" text.
         r = subprocess.run(
-            ["claude", "-p", _HOOK_PROMPT + prompt, "--model", model],
-            capture_output=True, text=True, timeout=120,
+            ["claude", "-p", _HOOK_PROMPT + prompt, "--model", model, "--permission-mode", "plan"],
+            capture_output=True, text=True, timeout=120, cwd=tempfile.gettempdir(),
         )
     except FileNotFoundError:
         return fail("not_installed",
@@ -1443,12 +1583,20 @@ def _extract_agent_json(text: str):
     tools = obj.get("tools") if isinstance(obj.get("tools"), list) else []
     model = str(obj.get("model", "") or "")
     effort = str(obj.get("effort", "") or "")
+    max_turns = ""
+    try:
+        mt = int(str(obj.get("maxTurns", "")).strip())
+        if mt > 0:
+            max_turns = str(mt)
+    except (TypeError, ValueError):
+        max_turns = ""
     return {
         "name": name,
         "description": str(obj.get("description", ""))[:600],
         "tools": [str(t) for t in tools][:20],
         "model": model if model in _MODELS_OK else "",
         "effort": effort if effort in _EFFORT_OK else "",
+        "maxTurns": max_turns,
         "body": str(obj.get("body", ""))[:10000],
     }
 
@@ -1468,8 +1616,10 @@ def agents_generate(payload: dict = Body(...)):
         return {"ok": False, "reason": reason, "message": message, "agent": None, "raw": raw}
 
     try:
-        r = subprocess.run(["claude", "-p", prompt, "--model", model],
-                           capture_output=True, text=True, timeout=120)
+        # plan mode + scratch cwd: the generator only emits a JSON definition,
+        # so it never needs to touch the filesystem or run commands.
+        r = subprocess.run(["claude", "-p", prompt, "--model", model, "--permission-mode", "plan"],
+                           capture_output=True, text=True, timeout=120, cwd=tempfile.gettempdir())
     except FileNotFoundError:
         return fail("not_installed", "The `claude` CLI isn’t installed on this machine.")
     except subprocess.TimeoutExpired:
