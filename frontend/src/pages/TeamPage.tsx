@@ -194,7 +194,7 @@ export function TeamPage() {
       const res = await api.generateAgent(r.title, r.instruction);
       if (!res.ok || !res.agent) { toast(res.message || "Generation failed", "err"); return; }
       // saving never overwrites an existing agent, so pick a free name
-      const taken = new Set((await api.listAgents()).agents.map((a) => a.name));
+      const taken = new Set((await api.listAgents()).agents.flatMap((a) => [a.name, a.path.split("/").pop()?.replace(/\.md$/, "") ?? ""]));
       let agentName = res.agent.name;
       for (let n = 2; taken.has(agentName); n++) agentName = `${res.agent.name.slice(0, 60)}-${n}`;
       await api.saveAgent(agentName, { ...res.agent, name: agentName }); // into the global roster
@@ -273,6 +273,8 @@ export function TeamPage() {
       const meta = rawOnly ? undefined : { v: 1, name, task, maxCycles, roles };
       const r = await api.saveWorkflow(name, script, proj || undefined, meta);
       toast(`Saved to ${r.path}${r.backup ? " (previous backed up)" : ""}`, "ok");
+      // after a rename or move the raw script now belongs to the file just written
+      setRawOnly((cur) => cur && { name, proj });
       loadWfs();
     } catch (e: any) { toast("Save failed: " + (e.message || e), "err"); }
     finally { setSaving(false); }

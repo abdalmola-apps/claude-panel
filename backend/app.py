@@ -340,15 +340,16 @@ def _fm_list(val: object) -> list[str]:
 
 
 def _agent_fields(fm: dict, body: str) -> dict:
+    # stripped like the submitted values, so padding alone never counts as an edit
     def text(key: str) -> str:
         v = fm.get(key)
-        return v if isinstance(v, str) else ""
+        return v.strip() if isinstance(v, str) else ""
 
     def word(key: str) -> str:  # one-word values: a trailing comment is not part of them
         return re.sub(r"\s#.*$", "", text(key)).strip()
 
     return {
-        "name": text("name"),
+        "name": word("name"),
         "description": text("description"),
         **{k: _fm_list(fm.get(k)) for k in _AGENT_LIST_KEYS},
         **{k: word(k) for k in ("model", "maxTurns", "effort", "permissionMode", "memory", "isolation", "color")},
@@ -370,7 +371,7 @@ def _parse_agent(path: Path) -> dict:
 
 def _fm_scalar(v: str) -> str:
     """Plain when YAML reads it back as the same string, else double-quoted."""
-    if (v[:1] in tuple("\"'[]{}>|*&!%@`#,?-:") or re.search(r"[\n\t]|\s#|:\s|:$", v)
+    if (v[:1] in tuple("\"'[]{}>|*&!%@`#,?-:") or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]|\s#|:\s|:$", v)
             or re.fullmatch(r"(?i)true|false|null|~|[-+.\d][\d.e_:+-]*", v)):
         return json.dumps(v, ensure_ascii=False)
     return v
@@ -745,16 +746,16 @@ def _agent_files(adir: Path) -> dict[Path, str]:
             fm, _ = _parse_frontmatter(p.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             continue
-        name = fm.get("name")
-        if isinstance(name, str) and name:
+        name = _agent_fields(fm, "")["name"]
+        if name:
             out[p] = name
     return out
 
 
 def _agent_file_ok(adir: Path, path: object) -> Path:
     """An existing .md file inside adir, or refuse."""
-    if not isinstance(path, str):
-        raise HTTPException(400, "path must be a string")
+    if not isinstance(path, str) or "\0" in path:
+        raise HTTPException(400, "path must be a string without NUL characters")
     p = Path(path)
     if p.suffix != ".md" or adir.resolve() not in p.resolve().parents or p.resolve().suffix != ".md":
         raise HTTPException(400, "refused: not a .md file inside this agents directory")
