@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { useStore } from "../lib/store";
 import { useT } from "../lib/i18n";
+import { lintRule } from "../lib/permLint";
 import type { PermList } from "../lib/types";
+import { WorkingDirectoriesCard } from "../components/WorkingDirectoriesCard";
 
 const META: Record<PermList, { label: string; badge: string; desc: string }> = {
   allow: { label: "Allow", badge: "allow", desc: "runs without a prompt" },
@@ -76,8 +78,18 @@ export function PermissionsPage() {
           />
         ))}
       </div>
+
+      <WorkingDirectoriesCard />
     </div>
   );
+}
+
+function RuleLint({ list, rule }: { list: PermList; rule: string }) {
+  const t = useT();
+  const { scope } = useStore();
+  const w = lintRule(list, rule, !!scope);
+  if (!w) return null;
+  return <div className="rule-lint"><span className="badge ask">{t("check", "تحقّق")}</span> {t(w.en, w.ar)}</div>;
 }
 
 function PermColumn({
@@ -105,7 +117,7 @@ function PermColumn({
         {rules.length === 0 && <div style={{ color: "var(--muted)", fontSize: 12, padding: 8 }}>{t("No rules.", "لا توجد قواعد.")}</div>}
         {rules.map((r) => (
           <div className="rule" key={r}>
-            <span className="txt">{r}</span>
+            <span className="txt">{r}<RuleLint list={list} rule={r} /></span>
             <span className="acts">
               {others.map((o) => (
                 <button key={o} title={t(`move to ${META[o].label}`, `النقل إلى ${META_AR[o].label}`)} onClick={() => onMove(o, r)}>
@@ -125,6 +137,9 @@ function PermColumn({
           onKeyDown={(e) => { if (e.key === "Enter" && text.trim()) { onAdd(text.trim()); setText(""); } }}
         />
         <button className="btn sm" disabled={!text.trim()} onClick={() => { onAdd(text.trim()); setText(""); }}>+</button>
+      </div>
+      <div aria-live="polite" style={{ paddingInline: 8, paddingBlockEnd: text.trim() ? 8 : 0 }}>
+        {text.trim() && <RuleLint list={list} rule={text.trim()} />}
       </div>
     </div>
   );

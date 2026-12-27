@@ -456,11 +456,18 @@ def system_info():
     wf_ram = _clamp(int(tot // 2) if tot else 16, 2, 16)
     workflow = min(wf_cpu, wf_ram)
 
-    # Session-wide Agent-tool cap (Claude Code default 20). Broader than one
-    # workflow; ~1.5 GB/agent and 2x logical cores, capped at the default 20.
-    sub_cpu = _clamp(logical * 2, 4, 20)
-    sub_ram = _clamp(int(tot // 1.5) if tot else 20, 4, 20)
+    # Session-wide Agent-tool cap: ~1.5 GB/agent and 2x logical cores, never above
+    # Claude Code's own default (v2.1.349+: 64, or 32 with 4 GB of memory or less).
+    default_sub = 32 if 0 < tot <= 4 else 64
+    sub_cpu = _clamp(logical * 2, 4, default_sub)
+    sub_ram = _clamp(int(tot // 1.5) if tot else default_sub, 4, default_sub)
     subagents = min(sub_cpu, sub_ram)
+
+    # The Bash sandbox needs both on Linux; None where it has no such dependency.
+    sandbox_deps = (
+        {name: shutil.which(name) is not None for name in ("bwrap", "socat")}
+        if os.uname().sysname == "Linux" else None
+    )
 
     return {
         "cpu": {"logical": logical, "physical": physical, "model": _cpu_model()},
@@ -475,8 +482,10 @@ def system_info():
             "logical": logical,
             "totalGB": round(tot, 1),
             "wfCpu": wf_cpu, "wfRam": wf_ram,
-            "subCpu": sub_cpu, "subRam": int(tot // 1.5) if tot else 20,
+            "subCpu": sub_cpu, "subRam": int(tot // 1.5) if tot else default_sub,
+            "subDefault": default_sub,
         },
+        "sandboxDeps": sandbox_deps,
     }
 
 

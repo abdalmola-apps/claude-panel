@@ -48,16 +48,27 @@ export function UltraPage() {
   const size = settings.workflowSizeGuideline ?? "";
   const ttl = settings.subagentPromptCacheTtl ?? "";
 
+  const ultraBlocked = !workflowsOn || env.CLAUDE_CODE_DISABLE_WORKFLOWS === "1";
+  const subDefault = sys?.detail.subDefault ?? 64;
+  // Below the default, the subagent recommendation is a throttle: offer it on
+  // its own row, but don't let the bulk button apply it.
+  const subThrottles = !!sys && sys.recommended[SUB_KEY] < subDefault;
+
   const applyRecommended = () => {
     if (!sys) return;
     patch((s) => {
       s.env = { ...(s.env ?? {}) };
-      Object.entries(sys.recommended).forEach(([k, v]) => { s.env![k] = String(v); });
+      Object.entries(sys.recommended).forEach(([k, v]) => {
+        if (k !== SUB_KEY || !subThrottles) s.env![k] = String(v);
+      });
     });
-    toast(t(`Tuned for ${sys.cpu.logical} threads / ${sys.mem.totalGB} GB — ${sys.recommended[WF_KEY]} workflow agents, ${sys.recommended[SUB_KEY]} subagents`, `تم الضبط لعدد ${sys.cpu.logical} خيط / ${sys.mem.totalGB} غيغابايت — ${sys.recommended[WF_KEY]} وكيل سير عمل و${sys.recommended[SUB_KEY]} وكيل فرعي`), "ok");
+    const subs = subThrottles
+      ? { en: "", ar: "" }
+      : { en: `, ${sys.recommended[SUB_KEY]} subagents`, ar: ` و${sys.recommended[SUB_KEY]} وكيل فرعي` };
+    toast(t(`Tuned for ${sys.cpu.logical} threads / ${sys.mem.totalGB} GB — ${sys.recommended[WF_KEY]} workflow agents${subs.en}`, `تم الضبط لعدد ${sys.cpu.logical} خيط / ${sys.mem.totalGB} غيغابايت — ${sys.recommended[WF_KEY]} وكيل سير عمل${subs.ar}`), "ok");
   };
   const matches = (key: string) => sys && String(sys.recommended[key]) === envVal(key);
-  const bothMatch = !!sys && matches(WF_KEY) && matches(SUB_KEY);
+  const bothMatch = !!sys && matches(WF_KEY) && (subThrottles || matches(SUB_KEY));
 
   return (
     <div className="main-inner">
@@ -104,10 +115,14 @@ export function UltraPage() {
           </Row>
           <Row
             title={t("Max concurrent subagents", "الحد الأقصى للوكلاء الفرعيين المتزامنين")}
-            desc={t(
-              `2× logical cores (=${sys.detail.subCpu}) vs ${sys.detail.totalGB} GB ÷ 1.5 (=${sys.detail.subRam}); take the min, cap at the default 20.`,
-              `ضعف النوى المنطقية (=${sys.detail.subCpu}) مقابل ${sys.detail.totalGB} غيغابايت ÷ 1.5 (=${sys.detail.subRam})؛ يُؤخذ الأصغر بحدٍّ أقصى 20 الافتراضي.`
+            desc={<>{t(
+              `2× logical cores (=${sys.detail.subCpu}) vs ${sys.detail.totalGB} GB ÷ 1.5 (=${sys.detail.subRam}); take the min, cap at the default ${subDefault}.`,
+              `ضعف النوى المنطقية (=${sys.detail.subCpu}) مقابل ${sys.detail.totalGB} غيغابايت ÷ 1.5 (=${sys.detail.subRam})؛ يُؤخذ الأصغر بحدٍّ أقصى ${subDefault} الافتراضي.`
             )}
+            {subThrottles && <><br /><b style={{ color: "var(--ask)" }}>{t(
+              `Below Claude Code's default of ${subDefault}, so using it lowers the limit. “Apply recommended” leaves it out.`,
+              `أقل من افتراضي Claude Code البالغ ${subDefault}، فاستخدامه يخفض الحد. لا يشمله زر «تطبيق المُوصى به».`
+            )}</b></>}</>}
           >
             <Reco reco={sys.recommended[SUB_KEY]} current={envVal(SUB_KEY)} onUse={() => setEnv(SUB_KEY, String(sys.recommended[SUB_KEY]))} match={!!matches(SUB_KEY)} />
           </Row>
@@ -121,7 +136,10 @@ export function UltraPage() {
       <Card title={t("Ultra mode", "الوضع الفائق")} sub={t("maximize thoroughness over cost", "أقصى دقة وشمول على حساب التكلفة")}>
         <Row
           title={t("Ultracode (persistent)", "Ultracode (دائم)")}
-          desc={t("When on, Claude authors & runs a Workflow on every substantive task and reasons at xhigh. Equivalent to settings key ultracode:true. A session can also force it with /effort ultracode.", "عند التفعيل، يؤلّف Claude ويُشغّل سير عمل في كل مهمة جوهرية ويفكّر بمستوى xhigh. يكافئ مفتاح الإعدادات ultracode:true. ويمكن للجلسة أيضًا فرضه عبر /effort ultracode.")}
+          desc={<>
+            {t("When on, Claude plans a workflow for each substantive task, at whatever effort level the session uses. Key: ultracode. For one session use /effort ultracode, or claude --effort ultracode, which also sets xhigh.", "عند التفعيل، يخطّط Claude سير عمل لكل مهمة جوهرية، بمستوى الجهد الذي تستخدمه الجلسة أيًّا كان. المفتاح: ultracode. لجلسة واحدة استخدم ‎/effort ultracode، أو claude --effort ultracode الذي يضبط أيضًا xhigh.")}
+            {ultraBlocked && <><br /><b style={{ color: "var(--ask)" }}>{t("No effect now: dynamic workflows are turned off in this file.", "بلا أثر حاليًا: سير العمل الديناميكي معطّل في هذا الملف.")}</b></>}
+          </>}
         >
           <Toggle on={settings.ultracode === true} onChange={(v) => setBool("ultracode", v)} />
         </Row>
@@ -217,11 +235,11 @@ export function UltraPage() {
         </Row>
         <Row
           title={t("Max concurrent subagents", "الحد الأقصى للوكلاء الفرعيين المتزامنين")}
-          desc={t("Env CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS — session-wide cap for the Agent tool (default 20). Not enforced while ultracode is on. Needs v2.1.217+.", "المتغيّر CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS — حدّ على مستوى الجلسة لأداة Agent (الافتراضي 20). لا يُطبَّق أثناء تفعيل ultracode. يتطلّب v2.1.217+.")}
+          desc={t("Env CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS — session-wide cap for the Agent tool (default 64, or 32 with 4 GB of memory or less). Not enforced while ultracode is on. Needs v2.1.217+.", "المتغيّر CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS — حدّ على مستوى الجلسة لأداة Agent (الافتراضي 64، أو 32 بذاكرة 4 غيغابايت أو أقل). لا يُطبَّق أثناء تفعيل ultracode. يتطلّب v2.1.217+.")}
         >
           <input
             type="number" min={1} className="input-sm" style={{ width: 110 }}
-            placeholder="20"
+            placeholder={String(subDefault)}
             value={envVal("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS")}
             onChange={(e) => setEnv("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", e.target.value)}
           />

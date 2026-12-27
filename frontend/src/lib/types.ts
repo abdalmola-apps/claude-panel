@@ -8,7 +8,22 @@ export interface Settings {
     ask?: string[];
     defaultMode?: string;
     additionalDirectories?: string[];
+    blockReadsOutsideWorkingDirectories?: boolean;
+    blockWritesOutsideWorkingDirectories?: boolean;
   };
+  sandbox?: {
+    [key: string]: unknown;
+    enabled?: boolean;
+    failIfUnavailable?: boolean;
+    autoAllowBashIfSandboxed?: boolean;
+    allowUnsandboxedCommands?: boolean;
+    excludedCommands?: string[];
+    filesystem?: { [key: string]: unknown; allowWrite?: string[]; denyRead?: string[] };
+    network?: { [key: string]: unknown; allowedDomains?: string[]; deniedDomains?: string[] };
+  };
+  autoMemoryEnabled?: boolean;
+  cleanupPeriodDays?: number;
+  disableWorkflows?: boolean;
   env?: Record<string, string>;
   enabledPlugins?: Record<string, boolean>;
   extraKnownMarketplaces?: Record<string, any>;
@@ -166,7 +181,8 @@ export interface SystemInfo {
   mem: { totalGB: number; availGB: number };
   load1: number;
   recommended: Record<string, number>;
-  detail: { logical: number; totalGB: number; wfCpu: number; wfRam: number; subCpu: number; subRam: number };
+  detail: { logical: number; totalGB: number; wfCpu: number; wfRam: number; subCpu: number; subRam: number; subDefault: number };
+  sandboxDeps: { bwrap: boolean; socat: boolean } | null;   // null: not needed on this OS
 }
 
 export interface SandboxStatus {

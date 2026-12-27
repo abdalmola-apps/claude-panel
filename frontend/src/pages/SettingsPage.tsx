@@ -1,16 +1,25 @@
 import { useMemo, useState } from "react";
 import { useStore } from "../lib/store";
 import { tildePath } from "../lib/util";
+import { setAt } from "../lib/settingsPath";
+import { BashSandboxCard } from "../components/BashSandboxCard";
+import { MemorySettingsCard } from "../components/MemorySettingsCard";
+import { InvalidEffort, ModelEffortCard } from "../components/ModelEffortCard";
+import { CommitNumber } from "../components/settingsFields";
 import { Card, Row, Segmented, Select, Toggle } from "../components/ui";
 import { useT } from "../lib/i18n";
 
 const MODE_LABEL: Record<string, string> = {
-  default: "default",
+  default: "manual (default)",
   plan: "plan",
+  auto: "auto",
   acceptEdits: "acceptEdits",
   bypassPermissions: "bypass",
   dontAsk: "dontAsk",
 };
+
+// Claude Code ignores these two when they come from a project or local file.
+const USER_ONLY_MODES = ["auto", "bypassPermissions"];
 
 export function SettingsPage() {
   const { settings, patch, meta, autoApply, scope, scopes,
@@ -23,7 +32,11 @@ export function SettingsPage() {
 
   const perms = settings.permissions ?? {};
   const env = settings.env ?? {};
-  const pct = env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? "";
+  const mode = perms.defaultMode === "manual" ? "default" : perms.defaultMode ?? "";
+  const modes = mode && !meta.modes.includes(mode) ? [...meta.modes, mode] : meta.modes;
+  const effort = settings.effortLevel ?? "";
+  const effortTitle = isProject ? t("Effort level", "مستوى الجهد") : t("Default effort (older models)", "مستوى الجهد الافتراضي (للنماذج الأقدم)");
+  const modelWindows = Object.entries(settings.modelSettings ?? {}).filter(([, m]) => m?.autoCompactWindow !== undefined);
 
   return (
     <div className="main-inner">
@@ -39,33 +52,57 @@ export function SettingsPage() {
       </div>
 
       <Card title={t("Core", "الأساسية")}>
-        <Row title={t("Permission mode", "وضع الصلاحيات")} desc={t("How tool calls are gated. bypass = no prompts (your CLAUDE.md stop-and-confirm still applies).", "كيفية ضبط استدعاءات الأدوات. bypass = بلا مطالبات (تبقى قاعدة التوقّف والتأكيد في CLAUDE.md سارية).")}>
+        <Row
+          title={t("Permission mode", "وضع الصلاحيات")}
+          desc={<>
+            {t("How tool calls are gated. bypass = no prompts (your CLAUDE.md stop-and-confirm still applies).", "كيفية ضبط استدعاءات الأدوات. bypass = بلا مطالبات (تبقى قاعدة التوقّف والتأكيد في CLAUDE.md سارية).")}{" "}
+            {isProject
+              ? t("Unset inherits from your other settings files. auto and bypass work only in Global settings.", "غير محدد: يُورَث من ملفات إعداداتك الأخرى. لا يعمل auto وbypass إلا في الإعدادات العامة.")
+              : t("Unset means auto in the terminal and VS Code, or manual for claude -p, when disableAutoMode is set, or when auto is unavailable.", "غير محدد: auto في الطرفية وVS Code، أو manual مع claude -p أو عند ضبط disableAutoMode أو عندما لا يتوفّر auto.")}
+            {isProject && USER_ONLY_MODES.includes(mode) && (
+              <><br /><b style={{ color: "var(--ask)" }}>{t(`“${mode}” has no effect in this file. Set it in ~/.claude/settings.json.`, `لا أثر للقيمة «${mode}» في هذا الملف. اضبطها في ‎~/.claude/settings.json.`)}</b></>
+            )}
+          </>}
+        >
           <Segmented
             label={t("Permission mode", "وضع الصلاحيات")}
-            value={perms.defaultMode ?? "default"}
-            options={meta.modes.map((m) => ({ value: m, label: MODE_LABEL[m] ?? m }))}
-            onChange={(v) => patch((s) => { s.permissions = { ...(s.permissions ?? {}), defaultMode: v }; })}
+            value={mode}
+            options={[
+              { value: "", label: t("(unset)", "(غير محدد)") },
+              ...modes.map((m) => ({ value: m, label: MODE_LABEL[m] ?? m, disabled: isProject && USER_ONLY_MODES.includes(m) })),
+            ]}
+            onChange={(v) => patch((s) => setAt(s, ["permissions", "defaultMode"], v || undefined))}
           />
         </Row>
-        <Row title={t("Model", "النموذج")} desc={t("Default model for the session.", "النموذج الافتراضي للجلسة.")}>
+        <Row title={t("Model", "النموذج")} desc={t("Default model for the session. opusplan = Opus in plan mode, Sonnet otherwise. best = the same model as opus.", "النموذج الافتراضي للجلسة. opusplan = Opus في وضع التخطيط وSonnet فيما عداه. best = نموذج opus نفسه.")}>
           <Select
             label={t("Model", "النموذج")}
             value={settings.model ?? ""}
-            options={meta.models}
+            options={[...meta.models, ...meta.sessionModels]}
             allowEmpty={t("(unset)", "(غير محدد)")}
             onChange={(v) => patch((s) => { if (v) s.model = v; else delete s.model; })}
           />
         </Row>
-        <Row title={t("Effort level", "مستوى الجهد")} desc={t("Reasoning effort.", "جهد الاستدلال.")}>
+        <Row
+          title={effortTitle}
+          desc={<>
+            {isProject
+              ? t("Reasoning effort for every model without its own level below.", "جهد الاستدلال لكل نموذج ليس له مستوى خاص أدناه.")
+              : t("Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and newer ignore this in Global settings. Use Per-model effort below.", "تتجاهل Opus 5.5 وSonnet 5.5 وHaiku 5.5 وFable 5.2 والأحدث هذا المفتاح في الإعدادات العامة. استخدم مستوى الجهد لكل نموذج أدناه.")}
+            {effort !== "" && !meta.settingsEfforts.includes(effort) && <><br /><InvalidEffort level={effort} /></>}
+          </>}
+        >
           <Select
-            label={t("Effort level", "مستوى الجهد")}
-            value={settings.effortLevel ?? ""}
-            options={meta.efforts}
+            label={effortTitle}
+            value={effort}
+            options={meta.settingsEfforts}
             allowEmpty={t("(unset)", "(غير محدد)")}
             onChange={(v) => patch((s) => { if (v) s.effortLevel = v; else delete s.effortLevel; })}
           />
         </Row>
       </Card>
+
+      <ModelEffortCard />
 
       <Card title={t("Auto-compact", "الضغط التلقائي")} sub={t("when the context window fills", "عند امتلاء نافذة السياق")}>
         <Row title={t("Enable auto-compact", "تفعيل الضغط التلقائي")} desc={t("Default is on. Off also disables idle compaction; /compact still works.", "التفعيل افتراضي. الإيقاف يُعطِّل أيضًا الضغط عند الخمول؛ لا يزال /compact يعمل.")}>
@@ -75,35 +112,40 @@ export function SettingsPage() {
             onChange={(v) => patch((s) => { s.autoCompactEnabled = v; })}
           />
         </Row>
-        <Row title={t("Trigger threshold", "عتبة التشغيل")} desc={t("Percentage of the window at which it fires. Can only lower the model default.", "النسبة المئوية من النافذة التي يبدأ عندها. يمكن فقط خفض القيمة الافتراضية للنموذج.")}>
+        <Row title={t("Trigger threshold", "عتبة التشغيل")} desc={t("Percentage of the window at which it fires. It can’t raise the model’s own threshold. On 1M models, setting this also moves the default window from 400K to 1M unless you set a window below.", "النسبة المئوية من النافذة التي يبدأ عندها. لا يمكنها رفع عتبة النموذج نفسه. في نماذج 1M، ينقل ضبطها أيضًا النافذة الافتراضية من 400K إلى 1M ما لم تحدد نافذة أدناه.")}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <input
-              type="number" min={1} max={100} className="input-sm" style={{ width: 90 }}
-              value={pct}
-              placeholder={t("model default", "القيمة الافتراضية للنموذج")}
-              onChange={(e) => patch((s) => {
-                const val = e.target.value;
-                s.env = { ...(s.env ?? {}) };
-                if (val) s.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = val;
-                else delete s.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
-              })}
+            <CommitNumber
+              key={scope} label={t("Trigger threshold (percent)", "عتبة التشغيل (بالمئة)")} min={1} max={100} width={110}
+              value={env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE}
+              placeholder={t("default", "الافتراضي")}
+              onCommit={(n) => patch((s) => setAt(s, ["env", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], n === undefined ? undefined : String(n)))}
             />
             <span style={{ color: "var(--muted)" }}>%</span>
           </div>
         </Row>
         <Row title={t("Auto-compact window", "نافذة الضغط التلقائي")} desc={t("Token budget the % applies to (caps at the model's real context window).", "ميزانية الرموز التي تنطبق عليها النسبة (محدودة بنافذة السياق الفعلية للنموذج).")}>
-          <input
-            type="number" step={10000} className="input-sm" style={{ width: 150 }}
-            value={settings.autoCompactWindow ?? ""}
-            placeholder={t("per-model default", "الافتراضي لكل نموذج")}
-            onChange={(e) => patch((s) => {
-              const n = parseInt(e.target.value, 10);
-              if (Number.isFinite(n)) s.autoCompactWindow = n;
-              else delete s.autoCompactWindow;
-            })}
+          <CommitNumber
+            key={scope} label={t("Auto-compact window (tokens)", "نافذة الضغط التلقائي (بالرموز)")} min={100000} step={10000} width={220}
+            value={settings.autoCompactWindow}
+            placeholder={t("auto (400K on 1M models)", "تلقائي (400K لنماذج 1M)")}
+            onCommit={(n) => patch((s) => setAt(s, ["autoCompactWindow"], n))}
           />
         </Row>
+        {modelWindows.map(([id, m]) => (
+          <Row key={id} title={<span className="mono">{id}</span>} desc={t("Saved by /autocompact. Overrides the window above for this model.", "حُفظت بالأمر ‎/autocompact. تتجاوز النافذة أعلاه لهذا النموذج.")}>
+            <code className="mono">{String(m.autoCompactWindow)}</code>
+            <button
+              type="button" className="btn ghost sm"
+              aria-label={t(`Clear the window for ${id}`, `مسح نافذة النموذج ${id}`)}
+              onClick={() => patch((s) => setAt(s, ["modelSettings", id, "autoCompactWindow"], undefined))}
+            >{t("Clear", "مسح")}</button>
+          </Row>
+        ))}
       </Card>
+
+      <MemorySettingsCard />
+
+      <BashSandboxCard />
 
       <Card title={t("Panel data usage", "استهلاك بيانات اللوحة")} sub={t("for low or metered connections — stored in this browser, not settings.json", "للاتصالات الضعيفة أو المحدودة — يُحفظ في هذا المتصفح، لا في settings.json")}>
         <Row
