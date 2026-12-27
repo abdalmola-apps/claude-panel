@@ -32,7 +32,7 @@ function VisibilitySelect({ name, value, onChange }: { name: string; value: stri
 }
 
 export function SkillsPage() {
-  const { toast, settings, patch, scope, scopes, setScope } = useStore();
+  const { toast, settings, patch, scope, scopes, setScope, dirty } = useStore();
   const tr = useT();
   const { confirm, node: confirmNode } = useConfirm();
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -88,14 +88,15 @@ export function SkillsPage() {
 
       <Card title={tr("Settings for this page", "إعدادات هذه الصفحة")}>
         <Row title={tr("Settings file", "ملف الإعدادات")} desc={tr("Visibility and sync are written to this file. A file with higher precedence can still override it.", "يُكتب الظهور والمزامنة في هذا الملف. وقد يتجاوزه ملف ذو أولوية أعلى.")}>
-          <select className="scope-select" aria-label={tr("Settings file", "ملف الإعدادات")} value={scope} onChange={(e) => setScope(e.target.value)}>
+          {/* Switching with an unsaved draft would lose it, or auto-save it into the other file. */}
+          <select className="scope-select" disabled={dirty} title={dirty ? tr("Save or revert your changes first", "احفظ تغييراتك أو تراجع عنها أولًا") : undefined} aria-label={tr("Settings file", "ملف الإعدادات")} value={scope} onChange={(e) => setScope(e.target.value)}>
             {scopes.map((s) => <option key={s.id} value={s.kind === "user" ? "" : s.path}>{s.kind === "user" ? tr("Global (user)", "عام (المستخدم)") : s.label}</option>)}
           </select>
         </Row>
         <ClaudeAiSyncRow
           settingKey="syncClaudeAiSkills"
           title={tr("Sync skills from claude.ai", "مزامنة المهارات من claude.ai")}
-          desc={tr("Off stops downloads and can move already downloaded skills to a .trash folder. On removes the key, which is the default.", "الإيقاف يمنع التنزيل وقد ينقل المهارات المنزَّلة مسبقًا إلى مجلد ‎.trash. التشغيل يزيل المفتاح، وهو الوضع الافتراضي.")}
+          desc={tr("Off stops downloads and can move already downloaded skills to a .trash folder.", "الإيقاف يمنع التنزيل وقد ينقل المهارات المنزَّلة مسبقًا إلى مجلد ‎.trash.")}
         />
       </Card>
 

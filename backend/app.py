@@ -1397,10 +1397,18 @@ def _cli_scope(path: str | None) -> tuple[str, Path | None]:
         return "user", None
     if not isinstance(path, str):
         raise HTTPException(400, "path must be a string")
-    p = _settings_scope_ok(Path(path))
-    if p == SETTINGS.resolve():
+    _settings_scope_ok(Path(path))
+    # Scope and folder come from the path as given: a symlinked .claude or
+    # settings file resolves to some other project, or to the user's own file.
+    p = Path(path)
+    if p.name not in ("settings.json", "settings.local.json") or p.parent.name != ".claude":
+        raise HTTPException(400, "refused: not a .claude settings file")
+    root = p.parent.parent.resolve()
+    home = HOME.resolve()
+    if root != home and home not in root.parents:
+        raise HTTPException(400, "refused: project is outside your home directory")
+    if root == home and p.name == "settings.json":
         return "user", None
-    root = p.parent.parent
     if not root.is_dir():
         raise HTTPException(400, f"project folder no longer exists: {root}")
     return ("local" if p.name == "settings.local.json" else "project"), root
@@ -1479,9 +1487,25 @@ def _marketplace_plugins(name: str, location: str) -> list[dict] | None:
         return None
 
 
+def _cli_reachable(p: dict) -> bool:
+    """Whether _cli_scope can address this installation. A project install in
+    the home folder can't be: its settings file is also the user one, so acting
+    on it would hit the user-scope copy instead."""
+    scope, project = p.get("scope"), p.get("projectPath")
+    if scope == "user":
+        return True
+    if scope not in ("project", "local") or not isinstance(project, str) or not project:
+        return False
+    name = "settings.local.json" if scope == "local" else "settings.json"
+    try:
+        return _cli_scope(f"{project}/.claude/{name}")[0] == scope
+    except HTTPException:
+        return False
+
+
 @app.get("/api/plugins/installed")
 def plugins_installed():
-    return {"plugins": [{k: p[k] for k in _INSTALLED_FIELDS if k in p}
+    return {"plugins": [{**{k: p[k] for k in _INSTALLED_FIELDS if k in p}, "reachable": _cli_reachable(p)}
                         for p in _plugin_cli_list(["list"]) if isinstance(p.get("id"), str)]}
 
 

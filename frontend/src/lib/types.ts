@@ -133,6 +133,7 @@ export interface InstalledPlugin {
   version: string;
   scope: "user" | "project" | "local" | "managed" | "synced" | "session" | string;
   enabled: boolean;
+  reachable: boolean; // the panel can update or uninstall this installation
   projectPath?: string;
   lastUpdated?: string;
   errors?: string[];

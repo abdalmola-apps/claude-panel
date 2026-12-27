@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
 import type { CatalogEntry, CliResult, InstalledPlugin, McpServer } from "../lib/types";
@@ -55,11 +55,13 @@ function useCli(): Cli {
   const { dirty, reload, toast } = useStore();
   const [busy, setBusy] = useState<string | null>(null);
   const [last, setLast] = useState<CliRun | null>(lastRun);
+  const dirtyNow = useRef(dirty); // run() is also called from handlers that waited on a confirm
+  dirtyNow.current = dirty;
   const show = (r: CliRun | null) => { lastRun = r; setLast(r); };
 
   const run: Cli["run"] = async (card, id, label, fn) => {
     // The CLI edits the same settings files; saving an older draft afterwards would undo its change.
-    if (dirty) { toast(t("Save or revert your settings changes first", "احفظ تغييرات الإعدادات أو تراجع عنها أولًا"), "err"); return; }
+    if (dirtyNow.current) { toast(t("Save or revert your settings changes first", "احفظ تغييرات الإعدادات أو تراجع عنها أولًا"), "err"); return; }
     setBusy(id); show(null);
     try {
       const result = await fn();
@@ -72,6 +74,25 @@ function useCli(): Cli {
     setBusy(null);
   };
   return { busy, last, run, clear: () => show(null) };
+}
+
+/** Blocks the whole panel during a CLI run: an edit or a settings-file switch
+ *  meanwhile would leave a stale draft that a later save writes over the CLI's change. */
+function BusyDialog() {
+  const t = useT();
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => { ref.current?.showModal(); }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-label={t("Running the claude CLI", "جارٍ تشغيل claude CLI")}
+      onCancel={(e) => e.preventDefault()}
+      onKeyDown={(e) => { if (e.key === "Escape") e.preventDefault(); }}
+      style={{ background: "var(--panel)", color: "var(--text)", border: "1px solid var(--border)", borderRadius: 10, padding: "16px 20px", fontSize: 13 }}
+    >
+      {t("Running the claude CLI… this can take up to 3 minutes.", "جارٍ تشغيل claude CLI… قد يستغرق ذلك حتى 3 دقائق.")}
+    </dialog>
+  );
 }
 
 export function PluginsPage() {
@@ -99,6 +120,7 @@ export function PluginsPage() {
         <MarketplacesCard cli={cli} installed={installed} catalog={catalog} />
         <McpCard />
       </fieldset>
+      {cli.busy && <BusyDialog />}
     </div>
   );
 }
@@ -179,7 +201,7 @@ function PluginsCard({ cli, installed, error }: { cli: Cli; installed: Installed
         const mkt = marketplaceOf(id);
         const name = i?.displayName ?? id.slice(0, id.lastIndexOf("@"));
         const path = i ? installPath(i) : undefined;
-        const actionable = !!i && !UNMANAGED.has(mkt) && (i.scope === "user" || ((i.scope === "project" || i.scope === "local") && !!i.projectPath));
+        const actionable = !!i && !UNMANAGED.has(mkt) && i.reachable;
         const set: boolean | undefined = enabled[id];
         // Built-in and synced plugins load without an enabledPlugins entry; marketplace ones don't.
         const on = set ?? ((mkt === "builtin" || mkt === "synced") && !!i?.enabled);
@@ -196,6 +218,7 @@ function PluginsCard({ cli, installed, error }: { cli: Cli; installed: Installed
                 {[`@${mkt}`, i && i.version !== "unknown" ? i.version : "", i?.projectPath?.split("/").pop(), updated && t(`updated ${updated}`, `حُدّثت ${updated}`), i?.hasUserConfig && t("has options", "لها خيارات")].filter(Boolean).map((part, n) => <span key={n}>{n > 0 && " · "}<bdi>{part}</bdi></span>)}
               </div>
               {i?.scope === "synced" && <div className="src">{t("Synced from claude.ai: remove it there, or switch it off here.", "متزامنة من claude.ai: أزِلها من هناك، أو أوقفها من هنا.")}</div>}
+              {i && !i.reachable && (i.scope === "project" || i.scope === "local") && <div className="src">{t("The panel can’t update or remove this copy: its folder is missing, outside your home folder, or the home folder itself. Use the claude CLI.", "لا يمكن للوحة تحديث هذه النسخة أو إزالتها: مجلدها غير موجود، أو خارج مجلدك الرئيسي، أو هو المجلد الرئيسي نفسه. استخدم claude CLI.")}</div>}
               {i?.errors?.map((e) => <div key={e} className="src" style={{ color: "var(--deny)" }}><bdi>{e}</bdi></div>)}
               {i?.notes?.map((e) => <div key={e} className="src" style={{ color: "var(--ask)" }}><bdi>{e}</bdi></div>)}
             </div>
@@ -230,7 +253,7 @@ function PluginsCard({ cli, installed, error }: { cli: Cli; installed: Installed
       <ClaudeAiSyncRow
         settingKey="syncClaudeAiPlugins"
         title={t("Sync plugins from claude.ai", "مزامنة الإضافات من claude.ai")}
-        desc={t("Off stops downloading and loading them; in user settings, already downloaded ones also move to a .trash folder. On removes the key, which is the default.", "الإيقاف يمنع تنزيلها وتحميلها؛ وفي إعدادات المستخدم تُنقل المنزَّلة مسبقًا إلى مجلد ‎.trash. التشغيل يزيل المفتاح، وهو الوضع الافتراضي.")}
+        desc={t("Off stops downloading and loading them; in user settings, already downloaded ones also move to a .trash folder.", "الإيقاف يمنع تنزيلها وتحميلها؛ وفي إعدادات المستخدم تُنقل المنزَّلة مسبقًا إلى مجلد ‎.trash.")}
       />
       {node}
     </Card>
