@@ -78,7 +78,10 @@ export interface MemoryEntry {
   name: string;
   description: string;
   type: string;
+  modified: string;
   body: string;
+  /** the whole file, frontmatter included — what the editor must round-trip */
+  raw: string;
   path: string;
 }
 
@@ -99,27 +102,55 @@ export interface Session {
   ageSec: number;
   size: number;
   events: number;
+  name: string;
   title: string;
   working: boolean;
   live: boolean;
+  waiting: boolean;
+  bgId: string;
 }
 
 export interface RunningProc {
-  pid: number | string;
+  key: string;
+  /** null for a background session that has no process right now */
+  pid: number | null;
   uptimeSec: number;
   cwd: string;
   encoded: string;
+  kind: "interactive" | "background" | "";
+  bgId: string;
+  sessionId: string;
+  name: string;
+  state: string;
+  status: string;
+  waitingFor: string;
+}
+
+export interface FinishedSession {
+  key: string;
+  bgId: string;
+  name: string;
+  state: "done" | "failed" | "stopped" | string;
+  cwd: string;
+  startedSec: number;
+  firstTask: string;
 }
 
 export interface Worker {
-  pid: number | string;
+  key: string;
+  pid: number | null;
+  kind: "interactive" | "background" | "";
+  bgId: string;
+  state: string;
+  waitingFor: string;
+  name: string;
   cwd: string;
   project: string;
   uptimeSec: number;
   sessionId: string;
   firstTask: string;
-  ageSec: number;
-  status: "working" | "idle" | "stale" | string;
+  ageSec: number | null;
+  status: "working" | "waiting" | "idle" | "stale" | string;
   phase: string;
   currentTask: string;
   lastText: string;
