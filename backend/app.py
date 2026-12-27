@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1567,102 +1568,267 @@ def delete_workflow(payload: dict = Body(...)):
 # --------------------------------------------------------------------------- #
 # plugins: catalog + install + marketplace add
 # --------------------------------------------------------------------------- #
+# Leading alphanumeric so a name can never be read as a CLI flag (--keep-data).
+_PLUGIN_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_PLUGIN_SPEC_RE = re.compile(rf"^{_PLUGIN_NAME}@{_PLUGIN_NAME}$")
+_MARKETPLACE_RE = re.compile(rf"^{_PLUGIN_NAME}$")
+
+# mcpServers is deliberately absent: definitions can carry env and headers.
+_INSTALLED_FIELDS = (
+    "id", "version", "scope", "enabled", "projectPath", "lastUpdated",
+    "errors", "notes", "hasUserConfig", "displayName",
+)
+
+
+def _cli_scope(path: str | None) -> tuple[str, Path | None]:
+    """Map a settings-file path to the CLI's --scope and the cwd it applies to."""
+    if not path:
+        return "user", None
+    if not isinstance(path, str):
+        raise HTTPException(400, "path must be a string")
+    _settings_scope_ok(Path(path))
+    # Scope and folder come from the path as given: a symlinked .claude or
+    # settings file resolves to some other project, or to the user's own file.
+    p = Path(path)
+    if p.name not in ("settings.json", "settings.local.json") or p.parent.name != ".claude":
+        raise HTTPException(400, "refused: not a .claude settings file")
+    root = p.parent.parent.resolve()
+    home = HOME.resolve()
+    if root != home and home not in root.parents:
+        raise HTTPException(400, "refused: project is outside your home directory")
+    if root == home and p.name == "settings.json":
+        return "user", None
+    if not root.is_dir():
+        raise HTTPException(400, f"project folder no longer exists: {root}")
+    return ("local" if p.name == "settings.local.json" else "project"), root
+
+
+def _plugin_cli(args: list[str], cwd: Path | None = None) -> dict:
+    try:
+        r = subprocess.run(
+            ["claude", "plugin", *args],
+            capture_output=True, text=True, timeout=180, cwd=cwd, stdin=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        raise HTTPException(500, f"could not run claude plugin {args[0]}: {e}")
+    return {"ok": r.returncode == 0, "code": r.returncode,
+            "stdout": (r.stdout or "")[-4000:], "stderr": (r.stderr or "")[-4000:]}
+
+
+def _plugin_cli_list(args: list[str]) -> list[dict]:
+    """Run a read-only `claude plugin … --json` command that prints an array."""
+    try:
+        r = subprocess.run(
+            ["claude", "plugin", *args, "--json"],
+            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        raise HTTPException(500, f"could not run claude plugin {args[0]}: {e}")
+    if r.returncode != 0:
+        raise HTTPException(500, f"claude plugin {args[0]} exited {r.returncode}: {(r.stderr or '')[-300:]}")
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, list):
+        raise HTTPException(500, f"claude plugin {args[0]} returned unexpected output")
+    return [x for x in data if isinstance(x, dict)]
+
+
+def _plugin_spec(payload: dict) -> str:
+    spec = str(payload.get("spec") or "").strip()
+    if not _PLUGIN_SPEC_RE.match(spec):
+        raise HTTPException(400, "spec must look like name@marketplace")
+    return spec
+
+
+def _marketplace_name(payload: dict) -> str:
+    name = str(payload.get("name") or "").strip()
+    if not _MARKETPLACE_RE.match(name):
+        raise HTTPException(400, "invalid marketplace name")
+    return name
+
+
+def _url_without_secrets(url: str) -> str:
+    """Drop userinfo, query and fragment: git URLs can embed a token there."""
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return ""
+    if not u.scheme or not u.netloc:
+        return url.split("?")[0]  # scp-style git@host:org/repo
+    return f"{u.scheme}://{u.netloc.rpartition('@')[2]}{u.path}"
+
+
+def _marketplace_plugins(name: str, location: str) -> list[dict] | None:
+    """Plugins in a local marketplace manifest; None when it can't be read."""
+    if not location:
+        return None
+    mf = Path(location)
+    if not mf.is_file():  # a `file` source is the manifest itself
+        mf = mf / ".claude-plugin" / "marketplace.json"
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        return [{"name": p["name"], "description": str(p.get("description") or ""),
+                 "key": f"{p['name']}@{name}"}
+                for p in data["plugins"] if isinstance(p, dict) and isinstance(p.get("name"), str)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _cli_reachable(p: dict) -> bool:
+    """Whether _cli_scope can address this installation. A project install in
+    the home folder can't be: its settings file is also the user one, so acting
+    on it would hit the user-scope copy instead."""
+    scope, project = p.get("scope"), p.get("projectPath")
+    if scope == "user":
+        return True
+    if scope not in ("project", "local") or not isinstance(project, str) or not project:
+        return False
+    name = "settings.local.json" if scope == "local" else "settings.json"
+    try:
+        return _cli_scope(f"{project}/.claude/{name}")[0] == scope
+    except HTTPException:
+        return False
+
+
+@app.get("/api/plugins/installed")
+def plugins_installed():
+    return {"plugins": [{**{k: p[k] for k in _INSTALLED_FIELDS if k in p}, "reachable": _cli_reachable(p)}
+                        for p in _plugin_cli_list(["list"]) if isinstance(p.get("id"), str)]}
+
+
 @app.get("/api/plugins/catalog")
 def plugins_catalog():
+    error = ""
     try:
-        settings = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}
-    except (json.JSONDecodeError, OSError):
-        settings = {}  # a hand-broken settings.json shouldn't 500 the panel
-    enabled = settings.get("enabledPlugins", {}) or {}
-    markets = settings.get("extraKnownMarketplaces", {}) or {}
+        markets = _plugin_cli_list(["marketplace", "list"])
+    except HTTPException as e:
+        error = str(e.detail)
+        try:
+            settings = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}
+            known = settings.get("extraKnownMarketplaces") or {}
+            markets = [{**((v or {}).get("source") or {}), "name": k} for k, v in known.items()]
+        except (ValueError, OSError, AttributeError, TypeError):
+            markets = []  # a hand-broken settings.json shouldn't 500 the panel
     out = []
-    for mname, mval in markets.items():
-        src = (mval or {}).get("source", {}) or {}
-        entry = {"marketplace": mname, "sourceType": src.get("source", "?"),
-                 "location": src.get("path") or src.get("repo") or "",
-                 "plugins": [], "readable": False}
-        if src.get("source") == "directory":
-            mf = Path(src.get("path", "")) / ".claude-plugin" / "marketplace.json"
-            if mf.exists():
-                try:
-                    data = json.loads(mf.read_text(encoding="utf-8"))
-                    entry["readable"] = True
-                    for p in data.get("plugins", []):
-                        key = f"{p['name']}@{mname}"
-                        entry["plugins"].append({
-                            "name": p.get("name"),
-                            "description": p.get("description", ""),
-                            "key": key,
-                            "enabled": bool(enabled.get(key, False)),
-                        })
-                except Exception:
-                    pass
-        out.append(entry)
-    return {"catalog": out}
+    for m in markets:
+        name = m.get("name")
+        if not isinstance(name, str):
+            continue
+        plugins = _marketplace_plugins(name, str(m.get("installLocation") or m.get("path") or ""))
+        out.append({
+            "marketplace": name, "sourceType": str(m.get("source") or "?"),
+            "location": str(m.get("repo") or _url_without_secrets(str(m.get("url") or "")) or m.get("path") or ""),
+            "plugins": plugins or [], "readable": plugins is not None,
+        })
+    return {"catalog": out, "error": error}
 
 
 @app.post("/api/plugins/install")
 def plugins_install(payload: dict = Body(...)):
-    spec = (payload.get("spec") or "").strip()
-    if not re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$", spec):
-        raise HTTPException(400, "spec must look like name@marketplace")
-    try:
-        r = subprocess.run(
-            ["claude", "plugin", "install", spec],
-            capture_output=True, text=True, timeout=180,
-        )
-    except Exception as e:
-        raise HTTPException(500, f"could not run install: {e}")
-    return {"ok": r.returncode == 0, "code": r.returncode,
-            "stdout": (r.stdout or "")[-4000:], "stderr": (r.stderr or "")[-4000:]}
+    spec = _plugin_spec(payload)
+    scope, cwd = _cli_scope(payload.get("path"))
+    # No -y: it would silently accept a marketplace-declared shell command.
+    return _plugin_cli(["install", spec, "--scope", scope], cwd)
+
+
+@app.post("/api/plugins/update")
+def plugins_update(payload: dict = Body(...)):
+    spec = _plugin_spec(payload)
+    scope, cwd = _cli_scope(payload.get("path"))
+    return _plugin_cli(["update", spec, "--scope", scope], cwd)  # no -y, as for install
 
 
 @app.post("/api/marketplaces/add")
 def marketplace_add(payload: dict = Body(...)):
-    source = (payload.get("source") or "").strip()
-    if not source or len(source) > 400:
+    source = str(payload.get("source") or "").strip()
+    if not source or len(source) > 400 or source.startswith("-"):
         raise HTTPException(400, "source required")
-    try:
-        r = subprocess.run(
-            ["claude", "plugin", "marketplace", "add", source],
-            capture_output=True, text=True, timeout=180,
-        )
-    except Exception as e:
-        raise HTTPException(500, f"could not run: {e}")
-    return {"ok": r.returncode == 0, "code": r.returncode,
-            "stdout": (r.stdout or "")[-4000:], "stderr": (r.stderr or "")[-4000:]}
+    return _plugin_cli(["marketplace", "add", source])
 
 
 @app.post("/api/plugins/uninstall")
 def plugins_uninstall(payload: dict = Body(...)):
-    spec = (payload.get("spec") or "").strip()
-    if not re.match(r"^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$", spec):
-        raise HTTPException(400, "invalid plugin spec")
-    try:
-        r = subprocess.run(
-            ["claude", "plugin", "uninstall", spec, "-y"],
-            capture_output=True, text=True, timeout=180,
-        )
-    except Exception as e:
-        raise HTTPException(500, f"could not run uninstall: {e}")
-    return {"ok": r.returncode == 0, "code": r.returncode,
-            "stdout": (r.stdout or "")[-4000:], "stderr": (r.stderr or "")[-4000:]}
+    spec = _plugin_spec(payload)
+    scope, cwd = _cli_scope(payload.get("path"))
+    args = ["uninstall", spec, "--scope", scope, "-y"]
+    if payload.get("keepData") is True:
+        args.append("--keep-data")
+    return _plugin_cli(args, cwd)
+
+
+@app.post("/api/marketplaces/update")
+def marketplace_update(payload: dict = Body(...)):
+    return _plugin_cli(["marketplace", "update", _marketplace_name(payload)])
 
 
 @app.post("/api/marketplaces/remove")
 def marketplace_remove(payload: dict = Body(...)):
-    name = (payload.get("name") or "").strip()
-    if not re.match(r"^[A-Za-z0-9._-]+$", name):
-        raise HTTPException(400, "invalid marketplace name")
-    try:
-        r = subprocess.run(
-            ["claude", "plugin", "marketplace", "remove", name],
-            capture_output=True, text=True, timeout=180,
-        )
-    except Exception as e:
-        raise HTTPException(500, f"could not run: {e}")
-    return {"ok": r.returncode == 0, "code": r.returncode,
-            "stdout": (r.stdout or "")[-4000:], "stderr": (r.stderr or "")[-4000:]}
+    return _plugin_cli(["marketplace", "remove", _marketplace_name(payload)])
+
+
+# --------------------------------------------------------------------------- #
+# mcp servers (read-only)
+# --------------------------------------------------------------------------- #
+CLAUDE_JSON = HOME / ".claude.json"
+
+
+def _mcp_entry(name: str, cfg: object, scope: str, project: Path | None) -> dict:
+    """Describe a server without anything that can hold a secret: no env,
+    headers or args, only the host of a URL and the basename of a command."""
+    c = cfg if isinstance(cfg, dict) else {}
+    url, command = c.get("url"), c.get("command")
+    target = ""
+    if isinstance(url, str):
+        try:
+            target = urlsplit(url).hostname or ""
+        except ValueError:
+            pass
+    elif isinstance(command, str) and command.strip():
+        word = command.split()[0]
+        target = "" if "=" in word else Path(word).name  # skip an inline VAR=value
+    kind = c.get("type")
+    return {"name": name, "scope": scope,
+            "project": _short(project) if project else "", "projectPath": str(project) if project else "",
+            "type": kind if isinstance(kind, str) and kind else "stdio", "target": target}
+
+
+@app.get("/api/mcp")
+def list_mcp_servers():
+    """Configured servers, read from the files: `claude mcp list` health-checks
+    and can start them."""
+    servers: list[dict] = []
+    unreadable: list[str] = []
+
+    def read(path: Path) -> dict:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            unreadable.append(str(path))
+            return {}
+        return data
+
+    def add(holder: object, scope: str, project: Path | None) -> None:
+        found = holder.get("mcpServers") if isinstance(holder, dict) else None
+        if isinstance(found, dict):
+            servers.extend(_mcp_entry(n, c, scope, project) for n, c in found.items())
+
+    main = read(CLAUDE_JSON)
+    add(main, "user", None)
+    known = main.get("projects")
+    known = known if isinstance(known, dict) else {}
+    for proj, val in known.items():
+        add(val, "local", Path(proj))
+    roots = {p.resolve() for p in _discover_project_dirs()} | {Path(p).resolve() for p in known}
+    for root in sorted(roots):
+        add(read(root / ".mcp.json"), "project", root)
+    servers.sort(key=lambda s: (s["project"].lower(), s["name"].lower()))
+    return {"servers": servers, "unreadable": unreadable}
 
 
 # --------------------------------------------------------------------------- #
@@ -1947,18 +2113,37 @@ def agents_generate(payload: dict = Body(...)):
 # skills
 # --------------------------------------------------------------------------- #
 SKILLS_DIR = CLAUDE_DIR / "skills"
+COMMANDS_DIR = CLAUDE_DIR / "commands"
 
 
 def _parse_skill(md: Path) -> dict:
     fm, _ = _parse_frontmatter(md.read_text(encoding="utf-8", errors="ignore"))
     d = md.parent
     synced = "synced" in d.parts
+    raw = fm.get("name")
+    name = raw.strip("\"'") if isinstance(raw, str) else ""
+    name = name or d.name
+    desc = fm.get("description")
     return {
-        "name": fm.get("name", d.name),
-        "description": fm.get("description", ""),
+        "name": name,
+        # skillOverrides key. The prefix for synced skills is the full command
+        # name; the docs don't spell out the key form for them.
+        "key": f"anthropic-skills:{name}" if synced else name,
+        "description": desc if isinstance(desc, str) else "",
         "dir": str(d),
         "path": str(md),
         "source": "synced" if synced else "user",
+    }
+
+
+def _parse_command(md: Path) -> dict:
+    fm, _ = _parse_frontmatter(md.read_text(encoding="utf-8", errors="ignore"))
+    desc = fm.get("description")
+    key = ":".join(md.relative_to(COMMANDS_DIR).with_suffix("").parts)
+    return {
+        "name": key, "key": key,
+        "description": desc if isinstance(desc, str) else "",
+        "dir": str(md.parent), "path": str(md), "source": "command",
     }
 
 
@@ -1976,6 +2161,11 @@ def list_skills():
                     skills.append(_parse_skill(md))
                 except Exception:
                     continue
+    for md in COMMANDS_DIR.rglob("*.md"):
+        try:
+            skills.append(_parse_command(md))
+        except (OSError, ValueError):
+            continue
     skills.sort(key=lambda s: (s["source"], s["name"].lower()))
     return {"skills": skills, "dir": str(SKILLS_DIR)}
 
