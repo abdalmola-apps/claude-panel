@@ -14,6 +14,8 @@ const USE_INSTEAD: Record<string, string> = {
   Write: "Edit(./path)", Grep: "Read(./path)", Glob: "Read(./path)",
   NotebookEdit: "Edit(./path)", WebFetch: "WebFetch(domain:host)",
 };
+// Isolates code inside Arabic text, so its brackets, slashes and * keep their places.
+const ltr = (s: string) => `\u2066${s}\u2069`;
 const BASH_PARAMS = ["run_in_background", "description", "timeout", "dangerouslyDisableSandbox"];
 
 /**
@@ -29,7 +31,7 @@ export function lintRule(list: PermList, rule: string, isProject = false): LintM
   if (allow && tool.includes("*") && !/^mcp__[^*]+__/.test(tool)) {
     return {
       en: "Skipped: an allow rule can use * in the tool name only after mcp__<server>__.",
-      ar: "تُتخطّى: لا يمكن لقاعدة السماح استخدام * في اسم الأداة إلا بعد mcp__<server>__.",
+      ar: `تُتخطّى: لا يمكن لقاعدة السماح استخدام * في اسم الأداة إلا بعد ${ltr("mcp__<server>__")}.`,
     };
   }
   if (spec === null || spec === "") return null;
@@ -44,7 +46,7 @@ export function lintRule(list: PermList, rule: string, isProject = false): LintM
     if (tool.includes("*") || !/^mcp__.+?__.+/.test(tool)) {
       return {
         en: "Skipped: an MCP rule with parentheses must name one tool, as in mcp__server__tool(param:value).",
-        ar: "تُتخطّى: يجب أن تسمّي قاعدة MCP ذات الأقواس أداةً واحدة، مثل mcp__server__tool(param:value).",
+        ar: `تُتخطّى: يجب أن تسمّي قاعدة MCP ذات الأقواس أداةً واحدة، مثل ${ltr("mcp__server__tool(param:value)")}.`,
       };
     }
     return null;
@@ -56,7 +58,7 @@ export function lintRule(list: PermList, rule: string, isProject = false): LintM
   if (param && param === PRIMARY_FIELD[tool] && !(shell && spec === "command:*")) {
     return {
       en: `Ignored: ${param} can't be matched by name. Write it like ${USE_INSTEAD[tool]}.`,
-      ar: `تُتجاهل: لا يمكن مطابقة ${param} بالاسم. اكتبها على نحو ${USE_INSTEAD[tool]}.`,
+      ar: `تُتجاهل: لا يمكن مطابقة ${param} بالاسم. اكتبها على نحو ${ltr(USE_INSTEAD[tool])}.`,
     };
   }
 
@@ -65,13 +67,13 @@ export function lintRule(list: PermList, rule: string, isProject = false): LintM
     if (tool === "Write" || tool === "NotebookEdit" || tool === "MultiEdit") {
       return {
         en: `Never matched: ${tool} rules with a path have no effect. Use Edit(${spec}).`,
-        ar: `لا تُطابَق أبدًا: قواعد ${tool} التي تحوي مسارًا بلا أثر. استخدم Edit(${spec}).`,
+        ar: `لا تُطابَق أبدًا: قواعد ${tool} التي تحوي مسارًا بلا أثر. استخدم ${ltr(`Edit(${spec})`)}.`,
       };
     }
     if (tool === "Glob" || tool === "Grep") {
       return {
         en: `Never matched: ${tool} rules with a path have no effect. Use Read(${spec}).`,
-        ar: `لا تُطابَق أبدًا: قواعد ${tool} التي تحوي مسارًا بلا أثر. استخدم Read(${spec}).`,
+        ar: `لا تُطابَق أبدًا: قواعد ${tool} التي تحوي مسارًا بلا أثر. استخدم ${ltr(`Read(${spec})`)}.`,
       };
     }
   }
@@ -79,14 +81,14 @@ export function lintRule(list: PermList, rule: string, isProject = false): LintM
   if (tool === "Bash" && spec.replace(/:\*$/, "").includes(":*") && !(isParamRule && BASH_PARAMS.includes(param))) {
     return {
       en: "The :* form works only at the end. Here the colon is matched literally; use a space and *.",
-      ar: "لا تعمل الصيغة :* إلا في النهاية. تُطابَق النقطتان هنا حرفيًا؛ استخدم مسافة ثم *.",
+      ar: `لا تعمل الصيغة ${ltr(":*")} إلا في النهاية. تُطابَق النقطتان هنا حرفيًا؛ استخدم مسافة ثم *.`,
     };
   }
 
   if ((tool === "Read" || tool === "Edit") && /^\/(home|Users|etc|root|var|tmp|opt|mnt|srv)(\/|$)/.test(spec)) {
     return {
       en: `Probably needs //: a single / is relative to ${isProject ? "the project" : "~/.claude"}. For an absolute path use ${tool}(/${spec}).`,
-      ar: `تحتاج غالبًا إلى //: الشرطة المفردة / نسبية إلى ${isProject ? "المشروع" : "‎~/.claude"}. للمسار المطلق استخدم ${tool}(/${spec}).`,
+      ar: `تحتاج غالبًا إلى ${ltr("//")}: الشرطة المفردة / نسبية إلى ${isProject ? "المشروع" : "‎~/.claude"}. للمسار المطلق استخدم ${ltr(`${tool}(/${spec})`)}.`,
     };
   }
   return null;

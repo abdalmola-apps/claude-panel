@@ -117,7 +117,7 @@ function PermColumn({
         {rules.length === 0 && <div style={{ color: "var(--muted)", fontSize: 12, padding: 8 }}>{t("No rules.", "لا توجد قواعد.")}</div>}
         {rules.map((r) => (
           <div className="rule" key={r}>
-            <span className="txt">{r}<RuleLint list={list} rule={r} /></span>
+            <span className="txt"><bdi dir="ltr">{r}</bdi><RuleLint list={list} rule={r} /></span>
             <span className="acts">
               {others.map((o) => (
                 <button key={o} title={t(`move to ${META[o].label}`, `النقل إلى ${META_AR[o].label}`)} onClick={() => onMove(o, r)}>

@@ -257,6 +257,8 @@ select { cursor: pointer; appearance: none;
 }
 .input-sm { max-width: 220px; }
 .mono { font-family: var(--mono); }
+/* keeps leading *, / and trailing ) in place inside Arabic text */
+code.mono { direction: ltr; unicode-bidi: isolate; }
 
 /* toggle */
 .toggle {

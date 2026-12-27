@@ -76,7 +76,8 @@ function RetentionRow() {
     >
       <CommitNumber
         key={resetKey} label={title} min={1} width={110}
-        value={current} placeholder={String(DEFAULT_DAYS)} onCommit={commit}
+        value={current} placeholder={scope ? t("inherited", "موروث") : String(DEFAULT_DAYS)}
+        onCommit={commit} onEdit={() => setPending(null)}
       />
     </Row>
   );

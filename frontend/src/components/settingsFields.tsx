@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useT } from "../lib/i18n";
 import { Chips, Segmented, Toggle } from "./ui";
 
@@ -8,10 +9,11 @@ import { Chips, Segmented, Toggle } from "./ui";
  * Out-of-range text shows an error and is not committed. Escape restores.
  */
 export function CommitNumber({
-  value, onCommit, min, max, step, placeholder, label, width = 150,
+  value, onCommit, onEdit, min, max, step, placeholder, label, width = 150,
 }: {
   value: number | string | undefined;
   onCommit: (n: number | undefined) => void;
+  onEdit?: () => void;   // the text changed, so an earlier commit is out of date
   min: number;
   max?: number;
   step?: number;
@@ -48,11 +50,13 @@ export function CommitNumber({
         type="number" min={min} max={max} step={step} className="input-sm" style={{ width }}
         aria-label={label} aria-invalid={bad} aria-describedby={bad ? errId : undefined}
         value={text} placeholder={placeholder}
-        onChange={(e) => { setText(e.target.value); setBad(false); }}
+        onChange={(e) => { setText(e.target.value); setBad(false); onEdit?.(); }}
         onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === "Enter") commit();
-          if (e.key === "Escape") reset();
+          if (e.key === "Escape") { reset(); onEdit?.(); }
+          // flushed so the window-level Ctrl+S handler saves this value too
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") flushSync(commit);
         }}
       />
       {bad && (

@@ -123,7 +123,7 @@ export function Chips({
     <div className="chips">
       {values.map((v) => (
         <span className="chip" key={v}>
-          {v}
+          <bdi dir="ltr">{v}</bdi>
           <button type="button" aria-label={`remove ${v}`} onClick={() => onRemove(v)}>×</button>
         </span>
       ))}
