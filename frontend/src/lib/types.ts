@@ -57,9 +57,17 @@ export interface Agent {
   body: string;
   path: string;
   source: string;
-  // frontmatter keys the panel doesn't model (color, permission-mode, …);
-  // carried through on load so a Save round-trip never drops them.
-  extra?: Record<string, unknown>;
+  disallowedTools: string[];
+  permissionMode: string;
+  skills: string[];
+  memory: string;
+  isolation: string;
+  background: boolean;
+  color: string;
+  // frontmatter keys the panel has no control for; a save keeps their lines as they are
+  otherKeys?: string[];
+  // new agents only: file whose frontmatter this one starts from
+  copyFrom?: string;
 }
 
 export interface MemoryEntry {
