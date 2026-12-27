@@ -16,6 +16,7 @@ Safety model:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -713,17 +714,27 @@ def list_projects():
     return {"projects": out + rows}
 
 
+def _settings_rev(target: Path) -> str:
+    """Content hash of a settings file, "" when it does not exist."""
+    try:
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return ""
+
+
 @app.get("/api/settings")
 def get_settings(path: str | None = None):
     target = _settings_scope_ok(Path(path)) if path else SETTINGS
     if not target.exists():
-        return {"data": {}, "raw": "{}\n", "path": str(target), "exists": False}
-    text = target.read_text(encoding="utf-8")
+        return {"data": {}, "raw": "{}\n", "path": str(target), "exists": False, "rev": ""}
+    blob = target.read_bytes()
+    text = blob.decode("utf-8")
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise HTTPException(500, f"{target.name} is not valid JSON: {e}")
-    return {"data": data, "raw": text, "path": str(target), "exists": True}
+    return {"data": data, "raw": text, "path": str(target), "exists": True,
+            "rev": hashlib.sha256(blob).hexdigest()}
 
 
 @app.put("/api/settings")
@@ -740,10 +751,16 @@ def put_settings(payload: dict = Body(...)):
         raise HTTPException(400, "settings must be a JSON object")
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     json.loads(text)  # paranoia round-trip
+    # Claude Code writes this file too (/model, "always allow", plugins), so
+    # refuse to overwrite a version the client has not seen.
+    rev = payload.get("rev")
+    if rev is not None and rev != _settings_rev(target):
+        raise HTTPException(409, "the settings file changed on disk since it was loaded")
     target.parent.mkdir(parents=True, exist_ok=True)
     b = _backup(target)
     _atomic_write(target, text)
-    return {"ok": True, "backup": b, "path": str(target)}
+    return {"ok": True, "backup": b, "path": str(target),
+            "rev": hashlib.sha256(text.encode("utf-8")).hexdigest()}
 
 
 # --------------------------------------------------------------------------- #
@@ -1591,9 +1608,14 @@ def _background_entry(raw_id: object) -> dict:
 
 def _run_claude_session_cmd(cmd: str, bg_id: str) -> dict:
     global _live_cache
+    argv = ["claude", cmd, bg_id]
+    # respawn can start the Claude supervisor. Under systemd it would join this
+    # service's cgroup and die on the next panel restart, so give it its own.
+    if cmd == "respawn" and os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", *argv]
     try:
         r = subprocess.run(
-            ["claude", cmd, bg_id], cwd=str(HOME), stdin=subprocess.DEVNULL,
+            argv, cwd=str(HOME), stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as e:

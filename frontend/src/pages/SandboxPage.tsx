@@ -5,7 +5,7 @@ import { useStore } from "../lib/store";
 import { Card } from "../components/ui";
 import type { SandboxStats, SandboxStatus } from "../lib/types";
 
-function Cmd({ children }: { children: string }) {
+function Cmd({ children }: { children: ReactNode }) {
   return (
     <pre className="mono" style={{ margin: "6px 0 2px", padding: "7px 10px", background: "var(--panel-2, rgba(127,127,127,.1))", borderRadius: 6, fontSize: 11.5, whiteSpace: "pre-wrap", wordBreak: "break-word", overflowX: "auto" }}>{children}</pre>
   );

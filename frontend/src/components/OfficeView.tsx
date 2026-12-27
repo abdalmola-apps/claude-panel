@@ -16,7 +16,7 @@ const SUP_HEX = 0x8891e6;
 const hash = (k: string) => { let h = 0; for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) >>> 0; return h; };
 const isDark = () => document.documentElement.getAttribute("data-theme") !== "light";
 
-function disposeGroup(g: THREE.Object3D) {
+function disposeGroup(g: any) {
   const kids = [...g.children];
   for (const c of kids) {
     g.remove(c);
@@ -194,7 +194,7 @@ export function OfficeView({
     const dir = new THREE.DirectionalLight(0xffffff, 1.0);
     dir.position.set(7, 13, 5); dir.castShadow = true;
     dir.shadow.mapSize.set(1024, 1024); dir.shadow.camera.near = 1; dir.shadow.camera.far = 60;
-    const sc = dir.shadow.camera as THREE.OrthographicCamera;
+    const sc = dir.shadow.camera as any;
     sc.left = -16; sc.right = 16; sc.top = 16; sc.bottom = -16; sc.updateProjectionMatrix();
     scene.add(dir);
 

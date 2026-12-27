@@ -1,5 +1,9 @@
 import type { Agent, CatalogEntry, CliResult, FinishedSession, InstalledPlugin, McpServer, MemoryGroup, Meta, Project, RunningProc, SandboxStats, SandboxStatus, Scope, Session, SessionAgent, Settings, Skill, SystemInfo, Worker } from "./types";
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
 async function j<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
@@ -7,7 +11,7 @@ async function j<T>(res: Response): Promise<T> {
       const b = await res.json();
       if (b?.detail) msg = typeof b.detail === "string" ? b.detail : JSON.stringify(b.detail);
     } catch { /* ignore */ }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -21,11 +25,11 @@ export const api = {
   scopes: () => fetch("/api/scopes").then((r) => j<{ scopes: Scope[] }>(r)),
   getSettings: (path?: string) =>
     fetch("/api/settings" + (path ? `?path=${encodeURIComponent(path)}` : "")).then(
-      (r) => j<{ data: Settings; raw: string; path: string; exists?: boolean }>(r)
+      (r) => j<{ data: Settings; raw: string; path: string; exists?: boolean; rev: string }>(r)
     ),
-  saveSettings: (data: Settings, path?: string) =>
-    fetch("/api/settings", { method: "PUT", headers: H, body: JSON.stringify({ data, path }) }).then(
-      (r) => j<{ ok: boolean; backup: string | null; path: string }>(r)
+  saveSettings: (data: Settings, path?: string, rev?: string) =>
+    fetch("/api/settings", { method: "PUT", headers: H, body: JSON.stringify({ data, path, rev }) }).then(
+      (r) => j<{ ok: boolean; backup: string | null; path: string; rev: string }>(r)
     ),
   saveSettingsRaw: (raw: string, path?: string) =>
     fetch("/api/settings", { method: "PUT", headers: H, body: JSON.stringify({ raw, path }) }).then(

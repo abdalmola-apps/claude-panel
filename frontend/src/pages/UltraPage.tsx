@@ -90,7 +90,7 @@ export function UltraPage() {
           right={
             <button
               className={bothMatch ? "btn ghost sm" : "btn primary sm"}
-              disabled={bothMatch}
+              disabled={!!bothMatch}
               onClick={applyRecommended}
             >
               {bothMatch ? t("✓ Tuned to this machine", "✓ مضبوط لهذا الجهاز") : t("Apply recommended", "تطبيق المُوصى به")}

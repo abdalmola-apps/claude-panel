@@ -7,7 +7,8 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
+import { merge3 } from "./merge3";
 import type { Meta, Scope, Settings } from "./types";
 import type { Lang } from "./i18n";
 
@@ -18,7 +19,7 @@ interface Ctx {
   meta: Meta | null;
   scopes: Scope[];
   scope: string;                    // "" = global user settings; else a settings file path
-  setScope: (path: string) => void;
+  setScope: (path: string) => void | Promise<void>;
   settings: Settings | null;        // live draft (for the current scope)
   original: Settings | null;        // last-saved baseline
   dirty: boolean;
@@ -68,7 +69,10 @@ const clone = <T,>(o: T): T => JSON.parse(JSON.stringify(o));
 export function Store({ children }: { children: React.ReactNode }) {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [scopes, setScopes] = useState<Scope[]>([]);
-  const [scope, setScope] = useState<string>("");
+  const [scope, setScopeState] = useState<string>("");
+  const rev = useRef<string | undefined>(undefined); // disk version the draft is based on
+  const loadSeq = useRef(0);
+  const saving = useRef<Promise<void> | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [original, setOriginal] = useState<Settings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -136,22 +140,26 @@ export function Store({ children }: { children: React.ReactNode }) {
   }, []);
 
   const reload = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
+    await saving.current?.catch(() => {}); // never read a file mid-write
     try {
       const [m, sc, s] = await Promise.all([
         api.meta(),
         api.scopes(),
         api.getSettings(scope || undefined),
       ]);
+      if (seq !== loadSeq.current) return; // a newer load (other file) won
+      rev.current = s.rev;
       setMeta(m);
       setScopes(sc.scopes);
       setSettings(clone(s.data));
       setOriginal(clone(s.data));
     } catch (e: any) {
-      setError(e.message || String(e));
+      if (seq === loadSeq.current) setError(e.message || String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [scope]);
 
@@ -171,17 +179,65 @@ export function Store({ children }: { children: React.ReactNode }) {
     [settings, original]
   );
 
-  const save = useCallback(async (silent = false) => {
-    if (!settings) return;
+  const write = useCallback(async (silent: boolean) => {
+    if (!settings || !original) return;
+    const path = scope || undefined;
     try {
-      const r = await api.saveSettings(settings, scope || undefined);
-      setOriginal(clone(settings));
+      let data = settings;
+      let r;
+      try {
+        r = await api.saveSettings(data, path, rev.current);
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409) throw e;
+        // Claude Code changed the file meanwhile: replay our edits on top of it
+        const disk = await api.getSettings(path);
+        const merged = merge3(original, settings, disk.data);
+        if (!merged) {
+          throw new Error(lang === "ar"
+            ? "تغيّر الملف على القرص في الإعداد نفسه. أعِد التحميل ثم أعِد تعديلك."
+            : "this setting was also changed on disk. Reload, then redo your edit.");
+        }
+        data = merged as Settings;
+        r = await api.saveSettings(data, path, disk.rev);
+      }
+      rev.current = r.rev;
+      setOriginal(clone(data));
+      // keep anything typed while the request was in flight
+      setSettings((cur) => (cur && data !== settings ? ((merge3(settings, cur, data) as Settings | null) ?? cur) : cur));
       if (!silent) toast("Saved " + (scope ? "project settings" : "settings") + (r.backup ? " · backup written" : ""), "ok");
     } catch (e: any) {
       toast("Save failed: " + (e.message || e), "err");
       throw e;
     }
-  }, [settings, scope, toast]);
+  }, [settings, original, scope, toast, lang]);
+
+  // One write at a time, or the second would conflict with the first.
+  const latestWrite = useRef(write);
+  latestWrite.current = write;
+  const save = useCallback(async (silent = false) => {
+    while (saving.current) await saving.current.catch(() => {});
+    const p = latestWrite.current(silent);
+    saving.current = p;
+    try { await p; } finally { if (saving.current === p) saving.current = null; }
+  }, []);
+
+  // The draft belongs to one file: write or keep it before loading another,
+  // so it can never be saved into the newly selected one.
+  const setScope = useCallback(async (next: string) => {
+    if (next === scope) return;
+    if (dirty && !autoApply) {
+      toast(lang === "ar" ? "احفظ تغييراتك أو تراجع عنها أولًا" : "Save or revert your changes first", "err");
+      return;
+    }
+    if (autoTimer.current) window.clearTimeout(autoTimer.current);
+    if (dirty) {
+      try { await save(true); } catch { return; }
+    }
+    loadSeq.current++;
+    setSettings(null);
+    setOriginal(null);
+    setScopeState(next);
+  }, [scope, dirty, autoApply, save, toast, lang]);
 
   // Auto-apply: when enabled, persist the draft to disk 1s after the last edit.
   useEffect(() => {
