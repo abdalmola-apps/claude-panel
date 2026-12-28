@@ -269,7 +269,7 @@ function ConfirmDialog({
   useEffect(() => {
     const id = window.setInterval(() => {
       setLeft((s) => {
-        if (s <= 1) { window.clearInterval(id); finish(true); return 0; }
+        if (s <= 1) { window.clearInterval(id); finish(false); return 0; }
         return s - 1;
       });
     }, 1000);
@@ -284,14 +284,14 @@ function ConfirmDialog({
         <>
           <button className="btn ghost" onClick={() => finish(false)}>{t("Cancel", "إلغاء")}</button>
           <button className={danger ? "btn danger" : "btn primary"} onClick={() => finish(true)}>
-            {t("Confirm", "تأكيد")} ({left}{t("s", "ث")})
+            {t("Confirm", "تأكيد")}
           </button>
         </>
       }
     >
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>{msg}</div>
       <div style={{ marginTop: 10, color: "var(--muted)", fontSize: 11.5 }}>
-        {t("Auto-confirms in", "يُؤكَّد تلقائيًا خلال")} {left}{t("s", "ث")} {t("if you don’t choose.", "إن لم تختر.")}
+        {t("Cancels in", "يُلغى تلقائيًا خلال")} {left}{t("s", "ث")} {t("if you don’t choose.", "إن لم تختر.")}
       </div>
     </Modal>
   );
